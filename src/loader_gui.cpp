@@ -1,3 +1,4 @@
+#include <cwctype>
 #include "i18n.hpp"
 #include "process_windows.hpp"
 
@@ -230,6 +231,23 @@ void begin_operation(bool attach) {
     if (busy || operation_thread.joinable()) return;
     const DWORD pid = selected_pid();
     if (!pid) return;
+    if (attach) {
+        // Windows' own shell and settings windows and launchers are never the game. Loading
+        // the trainer there does nothing useful and the menu keys then seem to do nothing.
+        wchar_t process_name[MAX_PATH]{};
+        const int row = ListView_GetNextItem(target_list, -1, LVNI_SELECTED);
+        if (row >= 0) ListView_GetItemText(target_list, row, 1, process_name, MAX_PATH);
+        if (process_name[0]) {
+            std::wstring name = process_name;
+            for (auto& c : name) c = static_cast<wchar_t>(towlower(c));
+            const bool system_process = name == L"explorer.exe" || name == L"applicationframehost.exe" ||
+                name == L"systemsettings.exe" || name == L"gta6master.exe" || name == L"gta6master-cli.exe";
+            if (system_process || name.find(L"launcher") != std::wstring::npos) {
+                SetWindowTextW(status_text, text(Text::AttachNotGame));
+                return;
+            }
+        }
+    }
     busy = true;
     attaching = attach;
     operation_finished.store(false);

@@ -25,6 +25,7 @@ MESSAGE(Attaching, "Loading the DLL into the selected process…", "正在向所
 MESSAGE(Detaching, "Unloading the trainer…", "正在卸载修改器…")
 MESSAGE(AttachSucceeded, "Injection succeeded. PID {}", "注入成功。PID {}")
 MESSAGE(AttachFailed, "Injection failed. PID {}", "注入失败。PID {}")
+MESSAGE(AttachNotGame, "That is not the game. Select the game process (the row whose window shows the game, for example vodka.exe) and inject again.", "这不是游戏进程。请选择游戏进程（窗口为游戏画面的那一行，例如 vodka.exe）后再注入。")
 MESSAGE(DetachSucceeded, "Unload succeeded. PID {}", "卸载成功。PID {}")
 MESSAGE(DetachFailed, "Unload failed. PID {}", "卸载失败。PID {}")
 
