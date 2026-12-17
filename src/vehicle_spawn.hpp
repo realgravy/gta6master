@@ -23,6 +23,9 @@ bool busy() noexcept;
 // Counts spawns that produced a vehicle; last_spawned_preset() is the preset used by the latest one.
 std::uint32_t spawned_vehicle_serial() noexcept;
 std::size_t last_spawned_preset() noexcept;
+// Deletes the vehicle from the latest successful spawn, if it still exists.
+bool delete_last_spawned_available() noexcept;
+bool delete_last_spawned_vehicle();
 std::size_t preset_count();
 // Index 0 copies the occupied model; indices 1..N use the embedded catalog.
 const char* preset_name(std::size_t index, i18n::Language language);

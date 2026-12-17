@@ -27,6 +27,7 @@ using i18n::Text;
 using trainer_features::Vector3;
 constexpr std::uint64_t get_player = 0x2DFE46C8D8A0DAA1, current_vehicle = 0xE5D157829F6B52FE;
 constexpr std::uint64_t set_ped_into_vehicle = 0xEE3A097B6582F6EB;
+constexpr std::uint64_t delete_entity = 0x18DF83E9A16B15F6;
 constexpr std::uint64_t ped_in_vehicle_seat = 0x011502588BA7C4E6;
 constexpr std::uint64_t set_vehicle_lock_state = 0xF8A2AA2669087595;
 constexpr std::uint64_t clear_vehicle_hotwire_a = 0xE0EF4FFB6A7C23C7;
@@ -141,6 +142,7 @@ struct Work {
 std::atomic<bool> active{};
 std::atomic<std::size_t> last_spawned{};
 std::atomic<std::uint32_t> spawned_serial{};
+Entity last_vehicle{}; // Script thread only.
 std::atomic<bool> unlock_active{};
 struct WarpWork {
     Ped ped{};
@@ -558,6 +560,7 @@ Entity guid(std::uintptr_t entity) noexcept {
 void finish(Text status) {
     if (status == Text::SpawnDetected || status == Text::SpawnPostprocessApplied ||
         status == Text::SpawnPostprocessUnconfirmed) {
+        last_vehicle = work.result_vehicle;
         last_spawned.store(work.preset);
         spawned_serial.fetch_add(1);
     }
@@ -798,6 +801,20 @@ bool postprocess_complete(Entity vehicle, Ped ped, bool unlock_requested, bool s
 bool busy() noexcept { return active.load(); }
 std::uint32_t spawned_vehicle_serial() noexcept { return spawned_serial.load(); }
 std::size_t last_spawned_preset() noexcept { return last_spawned.load(); }
+bool delete_last_spawned_available() noexcept {
+    return available() && find_handler(delete_entity);
+}
+bool delete_last_spawned_vehicle() {
+    if (!delete_last_spawned_available()) return false;
+    return game_features::queue_action(Text::ActionQueued, [] {
+        const auto vehicle = last_vehicle;
+        last_vehicle = {};
+        if (!vehicle.IsValid() || !invoke<bool>(exists, vehicle)) return Text::ActionFailed;
+        invoke<void>(delete_entity, vehicle);
+        gta6master_log::write("Deleted the last spawned vehicle after taking its picture.");
+        return invoke<bool>(exists, vehicle) ? Text::ActionFailed : Text::VehiclePhotoVehicleRemoved;
+    });
+}
 std::size_t preset_count() {
     std::lock_guard lock(runtime_presets_mutex);
     return std::size(presets) + runtime_presets.size() + 1;
@@ -1021,6 +1038,7 @@ void tick() {
         gta6master_log::write("New matching vehicle detected for request " + std::to_string(work.request_id) +
             ": GUID low=" + std::to_string(result.Low) + ", high=" + std::to_string(result.High));
         if (!work.enter_when_ready && !work.unlock_when_ready) {
+            work.result_vehicle = result;
             finish(Text::SpawnDetected);
         } else {
             work.result_vehicle = result;

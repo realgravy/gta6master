@@ -121,6 +121,7 @@ public:
     }
 
     bool initialize(HWND game) {
+        game_ = game;
         WNDCLASSW cls{};
         cls.lpfnWndProc = menu_proc;
         cls.hInstance = instance_;
@@ -260,6 +261,7 @@ public:
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            handle_photo_session(game);
             if (handle_picture_capture(game)) continue;
             // Infinite Focus switched by a Lua script: the hook belongs to this thread.
             if (!focus_lock::apply_request()) game_features::report_status(Text::InfiniteFocusFailed);
@@ -382,6 +384,7 @@ private:
     }
 
     void open(HWND game) {
+        stop_photo_session(Text::VehiclePhotoSessionStopped);
         trainer_features::set_menu_window(window_);
         const bool was_open = IsWindowVisible(window_) && !overlay_active_;
         overlay_active_ = false;
@@ -460,7 +463,7 @@ private:
         const auto now = GetTickCount64();
         if (now < capture_at_) return capture_hidden_;
         if (!capture_hidden_) {
-            capture_reopen_menu_ = IsWindowVisible(window_) && !overlay_active_;
+            capture_reopen_menu_ = IsWindowVisible(window_) && !overlay_active_ && photo_state_ == PhotoState::Idle;
             capture_reopen_overlay_ = IsWindowVisible(window_) && overlay_active_;
             if (IsWindowVisible(window_)) {
                 const bool focused = GetForegroundWindow() == window_;
@@ -485,6 +488,92 @@ private:
         if (capture_reopen_menu_) open(game);
         else if (capture_reopen_overlay_) show_speedometer_overlay(game);
         return false;
+    }
+
+    void start_photo_session(HWND game, std::vector<std::size_t> models) {
+        photo_queue_.clear();
+        for (const auto index : models)
+            if (!pictures_.has(vehicle_spawn::preset_internal_name(index))) photo_queue_.push_back(index);
+        photo_next_ = 0;
+        photo_saved_ = 0;
+        photo_state_ = photo_queue_.empty() ? PhotoState::Idle : PhotoState::Spawn;
+        photo_wait_until_ = GetTickCount64() + 800;
+        if (photo_state_ == PhotoState::Idle) return;
+        gta6master_log::write("Vehicle photo session started for " + std::to_string(photo_queue_.size()) + " vehicles.");
+        close(game, false); // Keep the menu out of the way until the session ends.
+    }
+
+    void stop_photo_session(Text status) {
+        if (photo_state_ == PhotoState::Idle) return;
+        if (photo_state_ == PhotoState::WaitSpawn && vehicle_spawn::busy()) vehicle_spawn::cancel();
+        photo_state_ = PhotoState::Idle;
+        gta6master_log::write("Vehicle photo session ended. pictures saved=" + std::to_string(photo_saved_));
+        game_features::report_status(status);
+    }
+
+    // Spawns each queued vehicle ahead of the player, takes its picture and removes it again.
+    void handle_photo_session(HWND game) {
+        if (photo_state_ == PhotoState::Idle) return;
+        const auto now = GetTickCount64();
+        if (now < photo_wait_until_) return;
+        switch (photo_state_) {
+        case PhotoState::Spawn: {
+            if (photo_next_ >= photo_queue_.size()) {
+                stop_photo_session(Text::VehiclePhotoSessionDone);
+                return;
+            }
+            if (vehicle_spawn::busy() || vehicle_spawn::unlock_pending()) {
+                photo_wait_until_ = now + 250;
+                return;
+            }
+            if (!vehicle_spawn::available()) {
+                stop_photo_session(Text::VehiclePhotoSessionUnavailable);
+                return;
+            }
+            const auto preset = photo_queue_[photo_next_];
+            photo_serial_ = vehicle_spawn::spawned_vehicle_serial();
+            photo_started_ = now;
+            if (!vehicle_spawn::spawn(preset, spawn_distance_, false, false)) {
+                ++photo_next_;
+                photo_wait_until_ = now + 250;
+                return;
+            }
+            photo_state_ = PhotoState::WaitSpawn;
+            photo_wait_until_ = now + 300;
+            return;
+        }
+        case PhotoState::WaitSpawn:
+            if (vehicle_spawn::spawned_vehicle_serial() != photo_serial_) {
+                photo_serial_ = vehicle_spawn::spawned_vehicle_serial();
+                schedule_picture_capture(photo_queue_[photo_next_], 1800);
+                capture_reopen_menu_ = false;
+                photo_state_ = PhotoState::WaitCapture;
+            } else if (!vehicle_spawn::busy() && now - photo_started_ > 1500) {
+                ++photo_next_; // The game did not create this one; skip it.
+                photo_state_ = PhotoState::Spawn;
+            } else if (now - photo_started_ > 25000) {
+                vehicle_spawn::cancel();
+                ++photo_next_;
+                photo_state_ = PhotoState::Spawn;
+                photo_wait_until_ = now + 1000;
+            } else {
+                photo_wait_until_ = now + 100;
+            }
+            return;
+        case PhotoState::WaitCapture:
+            if (capture_at_) {
+                photo_wait_until_ = now + 100;
+                return;
+            }
+            if (pictures_.has(vehicle_spawn::preset_internal_name(photo_queue_[photo_next_]))) ++photo_saved_;
+            vehicle_spawn::delete_last_spawned_vehicle();
+            ++photo_next_;
+            photo_state_ = PhotoState::Spawn;
+            photo_wait_until_ = now + 700;
+            return;
+        case PhotoState::Idle:
+            return;
+        }
     }
 
     // Draws a picture scaled to fit the box, or a placeholder when there is none yet.
@@ -1317,6 +1406,25 @@ private:
         }
         if (ImGui::Checkbox(text(Text::VehiclePictureAutoCapture), &picture_auto_capture_))
             save_preference(L"VehiclePictureAutoCapture", picture_auto_capture_ ? 1u : 0u);
+        if (photo_state_ != PhotoState::Idle) {
+            const auto total = photo_queue_.size();
+            const auto current = std::min(photo_next_ + 1, total);
+            ImGui::Text(text(Text::VehiclePhotoSessionProgress), static_cast<unsigned>(current),
+                static_cast<unsigned>(total), current ? vehicle_spawn::preset_name(photo_queue_[current - 1], language_) : "");
+            ImGui::ProgressBar(total ? static_cast<float>(photo_next_) / static_cast<float>(total) : 0.0f);
+            if (ImGui::Button(text(Text::VehiclePhotoSessionStop))) stop_photo_session(Text::VehiclePhotoSessionStopped);
+        } else {
+            unsigned missing{};
+            for (const auto index : matching_list)
+                if (!pictures_.has(vehicle_spawn::preset_internal_name(index))) ++missing;
+            ImGui::BeginDisabled(!missing || !vehicle_spawn::available() || !vehicle_spawn::delete_last_spawned_available() ||
+                vehicle_spawn::busy() || capture_at_ != 0);
+            char label[160]{};
+            std::snprintf(label, sizeof(label), text(Text::VehiclePhotoSessionStart), missing);
+            if (ImGui::Button(label)) start_photo_session(game_, matching_list);
+            ImGui::EndDisabled();
+            ImGui::TextWrapped("%s", text(Text::VehiclePhotoSessionHelp));
+        }
         ImGui::BeginDisabled(!vehicle_spawn::available() || vehicle_spawn::busy() || vehicle_spawn::unlock_pending());
         ImGui::BeginDisabled(!vehicle_spawn::seat_available());
         ImGui::Checkbox(text(Text::EnterSpawnedVehicle), &spawn_enter_vehicle_);
@@ -1885,6 +1993,15 @@ private:
     bool capture_hidden_{};
     bool capture_reopen_menu_{};
     bool capture_reopen_overlay_{};
+    enum class PhotoState { Idle, Spawn, WaitSpawn, WaitCapture };
+    PhotoState photo_state_{PhotoState::Idle};
+    std::vector<std::size_t> photo_queue_;
+    std::size_t photo_next_{};
+    std::size_t photo_saved_{};
+    std::uint32_t photo_serial_{};
+    ULONGLONG photo_started_{};
+    ULONGLONG photo_wait_until_{};
+    HWND game_{};
 };
 
 DWORD run_session(HINSTANCE instance) {
