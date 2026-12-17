@@ -2,6 +2,20 @@
 
 English | [简体中文](README.zh-CN.md)
 
+## What's new in this fork
+
+This fork of [oakboat/gta6master](https://github.com/oakboat/gta6master) adds vehicle pictures to the vehicle spawn menu and a few quality-of-life changes.
+
+![Vehicle tab: vehicle list on the left, picture of the selected vehicle on the right](docs/vehicle-pictures-preview.png)
+
+*Layout preview (mockup). Real pictures are taken from your own game.*
+
+- **Vehicle pictures beside the list.** The vehicle tab lists the vehicles that match the category and search on the left and shows a picture of the selected one on the right. Vehicles without a picture are greyed out. Double-click a vehicle to spawn it.
+- **Automatic photo run.** **Take pictures of all listed vehicles** spawns each vehicle side-on ahead of you (8–30 m, 14 m by default), sets it on its wheels and holds it still, hides your character, takes the picture and removes the vehicle again, about 4 seconds per vehicle. Tick **Retake existing pictures** to replace old ones. Opening the menu stops the run.
+- **Manual pictures.** **Take picture** / **Retake picture** saves the current game view for the selected vehicle, and a picture is taken automatically after spawning a vehicle that has none. You can also drop your own PNG, JPG or BMP files into `%LOCALAPPDATA%\gta6master\vehicle_pictures`, named after the model's internal name (for example `buffalo.jpg`).
+- **New default keys.** **Insert** or **Home** opens the menu, **End** teleports to the map waypoint.
+- **Automatic injection.** The loader injects into `vodka.exe` by itself about 8 seconds after its window appears (**Options → Inject into vodka.exe automatically**). It refuses Explorer, settings windows and launchers, and its title shows the build date and version.
+
 gta6master is an open-source GTA VI single-player trainer for Windows x64. The current Native runtime targets Scarlett `1.0.2.1` under VIctory. The loader attaches the accompanying `gta6master.dll` to the VIctory runner that owns the selected game window. The trainer draws its menu in a separate Win32/D3D11 window alongside VIctory's F1 and F3 panels.
 
 ## Running the trainer
