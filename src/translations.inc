@@ -287,7 +287,7 @@ MESSAGE(VehiclePictureAutoCapture, "Take a picture after spawning a vehicle that
 MESSAGE(VehiclePictureSaved, "Vehicle picture saved.", "载具图片已保存。")
 MESSAGE(VehiclePictureFailed, "Could not take the vehicle picture. Keep the game window in front and try again.", "无法拍摄载具图片。请保持游戏窗口在前台后重试。")
 MESSAGE(VehiclePhotoSessionStart, "Take pictures of all listed vehicles (%u missing)", "为列表中所有载具拍照（缺少 %u 张）")
-MESSAGE(VehiclePhotoSessionHelp, "Stand in a wide open, flat area and keep the game window in front. The menu closes and your character is hidden, then each vehicle is spawned side-on ahead of you, set on its wheels, photographed and removed again, about 4 seconds each. Press Esc or open the menu to stop.", "请站在开阔平坦处并保持游戏窗口在前台。菜单会关闭，然后逐个在前方生成缺少图片的载具、拍照并删除，每辆约 4 秒。按 Esc 或打开菜单可停止。")
+MESSAGE(VehiclePhotoSessionHelp, "Stand in a wide open, flat area and keep the game window in front. The menu closes and your character is hidden, then each vehicle is spawned side-on ahead of you, set on its wheels on the ground, photographed and removed again, about 4 seconds each. Press Esc or open the menu to stop.", "请站在开阔平坦处并保持游戏窗口在前台。菜单会关闭，然后逐个在前方生成缺少图片的载具、拍照并删除，每辆约 4 秒。按 Esc 或打开菜单可停止。")
 MESSAGE(VehiclePhotoSessionProgress, "Taking pictures: %u of %u (%s)", "正在拍照：%u / %u（%s）")
 MESSAGE(VehiclePhotoSessionStop, "Stop taking pictures", "停止拍照")
 MESSAGE(VehiclePhotoSessionDone, "Finished taking vehicle pictures.", "载具拍照完成。")

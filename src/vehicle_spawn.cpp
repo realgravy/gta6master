@@ -569,7 +569,8 @@ void finish(Text status) {
             // Settle the vehicle on its wheels and hold it still for its picture.
             if (find_handler(place_on_ground)) invoke<bool>(place_on_ground, last_vehicle, true, std::int32_t{0}, false);
             if (find_handler(set_velocity)) invoke<void>(set_velocity, last_vehicle, Vector3{});
-            if (find_handler(freeze_position)) invoke<void>(freeze_position, last_vehicle, true);
+            // Not frozen: freezing held it wherever it was, sometimes above the road. The app
+            // places it on the ground again shortly before the picture.
         }
         last_spawned.store(work.preset);
         spawned_serial.fetch_add(1);
@@ -813,6 +814,15 @@ std::uint32_t spawned_vehicle_serial() noexcept { return spawned_serial.load(); 
 std::size_t last_spawned_preset() noexcept { return last_spawned.load(); }
 bool delete_last_spawned_available() noexcept {
     return available() && find_handler(delete_entity);
+}
+bool settle_last_spawned_vehicle() {
+    if (!available() || !find_handler(place_on_ground)) return false;
+    return game_features::queue_action(Text::ActionQueued, [] {
+        if (!last_vehicle.IsValid() || !invoke<bool>(exists, last_vehicle)) return Text::ActionFailed;
+        invoke<bool>(place_on_ground, last_vehicle, true, std::int32_t{0}, false);
+        if (find_handler(set_velocity)) invoke<void>(set_velocity, last_vehicle, Vector3{});
+        return Text::VehiclePhotoSessionRunning;
+    });
 }
 bool set_player_hidden(bool hidden) {
     if (!available() || !find_handler(set_visible)) return false;

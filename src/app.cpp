@@ -595,6 +595,7 @@ private:
                 photo_serial_ = vehicle_spawn::spawned_vehicle_serial();
                 schedule_picture_capture(photo_queue_[photo_next_], 1800);
                 capture_reopen_menu_ = false;
+                photo_settle_at_ = now + 700;
                 photo_state_ = PhotoState::WaitCapture;
             } else if (!vehicle_spawn::busy() && now - photo_started_ > 1500) {
                 ++photo_next_; // The game did not create this one; skip it.
@@ -609,6 +610,10 @@ private:
             }
             return;
         case PhotoState::WaitCapture:
+            if (photo_settle_at_ && now >= photo_settle_at_) {
+                photo_settle_at_ = 0;
+                vehicle_spawn::settle_last_spawned_vehicle();
+            }
             if (capture_at_) {
                 photo_wait_until_ = now + 100;
                 return;
@@ -2174,6 +2179,7 @@ private:
     std::uint32_t photo_serial_{};
     ULONGLONG photo_started_{};
     ULONGLONG photo_wait_until_{};
+    ULONGLONG photo_settle_at_{};
     HWND game_{};
 };
 

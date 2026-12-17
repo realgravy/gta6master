@@ -28,6 +28,8 @@ bool delete_last_spawned_available() noexcept;
 bool delete_last_spawned_vehicle();
 // Hides the player character during the photo session so it is not in the pictures.
 bool set_player_hidden(bool hidden);
+// Puts the photographed vehicle back on its wheels on the ground.
+bool settle_last_spawned_vehicle();
 std::size_t preset_count();
 // Index 0 copies the occupied model; indices 1..N use the embedded catalog.
 const char* preset_name(std::size_t index, i18n::Language language);
