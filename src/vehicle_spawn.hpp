@@ -43,7 +43,7 @@ bool refresh_runtime_catalog();
 [[nodiscard]] bool collect_nearby_vehicle_models_available() noexcept;
 bool collect_nearby_vehicle_models();
 bool spawn(std::size_t preset, float distance, bool enter_when_ready = false, bool unlock_when_ready = false,
-    bool photo = false);
+    bool photo = false, float photo_heading_degrees = 90.0f);
 bool cancel();
 void tick(); // Script thread only.
 void shutdown(); // Script thread only; submitted requests remain owned by the game.

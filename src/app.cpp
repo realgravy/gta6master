@@ -14,6 +14,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <iterator>
 #include <string>
@@ -278,6 +279,12 @@ public:
             previous_menu_secondary = menu_secondary;
             previous_escape = escape;
             previous_waypoint_hotkey = waypoint_hotkey;
+            // Esc stops a running photo run, as does opening the menu.
+            if (escape_pressed && photo_state_ != PhotoState::Idle &&
+                (foreground == game || foreground == window_)) {
+                stop_photo_session(Text::VehiclePhotoSessionStopped);
+                continue;
+            }
 
             if (IsWindowVisible(window_) && overlay_active_) {
                 if (menu_pressed && foreground == game) {
@@ -339,11 +346,16 @@ private:
                 RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
             picture_auto_capture_ = value != 0;
 
-        value = 14;
+        value = 10;
         size = sizeof(value);
         if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehiclePhotoDistance",
-                RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS && value >= 8 && value <= 30)
+                RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS && value >= 5 && value <= 30)
             photo_distance_ = static_cast<float>(value);
+        value = 90;
+        size = sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehiclePhotoAngle",
+                RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS && value < 360)
+            photo_angle_ = static_cast<float>(value);
 
         const auto load_hotkey = [](const wchar_t* name, UINT fallback) {
             DWORD stored{};
@@ -528,6 +540,8 @@ private:
         if (photo_state_ == PhotoState::Idle) return;
         if (photo_state_ == PhotoState::WaitSpawn && vehicle_spawn::busy()) vehicle_spawn::cancel();
         photo_state_ = PhotoState::Idle;
+        capture_at_ = 0;
+        capture_hidden_ = false;
         vehicle_spawn::delete_last_spawned_vehicle();
         vehicle_spawn::set_player_hidden(false);
         gta6master_log::write("Vehicle photo session ended. pictures saved=" + std::to_string(photo_saved_));
@@ -556,7 +570,7 @@ private:
             const auto preset = photo_queue_[photo_next_];
             photo_serial_ = vehicle_spawn::spawned_vehicle_serial();
             photo_started_ = now;
-            if (!vehicle_spawn::spawn(preset, photo_distance_, false, false, true)) {
+            if (!vehicle_spawn::spawn(preset, photo_distance_, false, false, true, photo_angle_)) {
                 ++photo_next_;
                 photo_wait_until_ = now + 250;
                 return;
@@ -1441,10 +1455,32 @@ private:
             for (const auto index : matching_list)
                 if (photo_retake_ || !pictures_.has(vehicle_spawn::preset_internal_name(index))) ++missing;
             ImGui::Checkbox(text(Text::VehiclePhotoRetake), &photo_retake_);
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(160.0f * dpi_scale_);
-            if (ImGui::SliderFloat(text(Text::VehiclePhotoDistance), &photo_distance_, 8.0f, 30.0f, "%.0f m"))
+            ImGui::SetNextItemWidth(200.0f * dpi_scale_);
+            if (ImGui::SliderFloat(text(Text::VehiclePhotoDistance), &photo_distance_, 5.0f, 30.0f, "%.0f m"))
                 save_preference(L"VehiclePhotoDistance", static_cast<DWORD>(photo_distance_ + 0.5f));
+            struct AnglePreset { Text label; float degrees; };
+            constexpr AnglePreset angle_presets[]{
+                {Text::VehiclePhotoAngleLeft, 90.0f}, {Text::VehiclePhotoAngleRight, 270.0f},
+                {Text::VehiclePhotoAngleFront, 180.0f}, {Text::VehiclePhotoAngleRear, 0.0f},
+                {Text::VehiclePhotoAngleFrontLeft, 135.0f}, {Text::VehiclePhotoAngleFrontRight, 225.0f},
+            };
+            const auto current_angle = std::find_if(std::begin(angle_presets), std::end(angle_presets),
+                [this](const AnglePreset& preset) { return std::abs(preset.degrees - photo_angle_) < 0.5f; });
+            ImGui::SetNextItemWidth(200.0f * dpi_scale_);
+            if (ImGui::BeginCombo(text(Text::VehiclePhotoAngle), current_angle != std::end(angle_presets) ?
+                    text(current_angle->label) : text(Text::VehiclePhotoAngleCustom))) {
+                for (const auto& preset : angle_presets) {
+                    if (ImGui::Selectable(text(preset.label), &preset == current_angle)) {
+                        photo_angle_ = preset.degrees;
+                        save_preference(L"VehiclePhotoAngle", static_cast<DWORD>(photo_angle_ + 0.5f));
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(200.0f * dpi_scale_);
+            if (ImGui::SliderFloat(text(Text::VehiclePhotoRotation), &photo_angle_, 0.0f, 359.0f, "%.0f\xC2\xB0"))
+                save_preference(L"VehiclePhotoAngle", static_cast<DWORD>(photo_angle_ + 0.5f));
             ImGui::BeginDisabled(!missing || !vehicle_spawn::available() || !vehicle_spawn::delete_last_spawned_available() ||
                 vehicle_spawn::busy() || capture_at_ != 0);
             char label[160]{};
@@ -2028,7 +2064,8 @@ private:
     std::size_t photo_next_{};
     std::size_t photo_saved_{};
     bool photo_retake_{};
-    float photo_distance_{14.0f};
+    float photo_distance_{10.0f};
+    float photo_angle_{90.0f};
     std::uint32_t photo_serial_{};
     ULONGLONG photo_started_{};
     ULONGLONG photo_wait_until_{};

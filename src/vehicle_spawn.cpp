@@ -952,13 +952,14 @@ bool collect_nearby_vehicle_models() {
         return Text::RuntimeVehicleCatalogRefreshed;
     });
 }
-bool spawn(std::size_t preset, float distance, bool enter_when_ready, bool unlock_when_ready, bool photo) {
+bool spawn(std::size_t preset, float distance, bool enter_when_ready, bool unlock_when_ready, bool photo,
+    float photo_heading_degrees) {
     if (!available() || busy() || (enter_when_ready && !seat_available()) ||
         (unlock_when_ready && !unlocked_spawn_available()) ||
         preset >= preset_count() || !std::isfinite(distance)) return false;
     distance = std::clamp(distance, 5.0f, 30.0f);
     return game_features::queue_action(Text::ActionQueued,
-        [preset, distance, enter_when_ready, unlock_when_ready, photo] {
+        [preset, distance, enter_when_ready, unlock_when_ready, photo, photo_heading_degrees] {
         if (stopping || busy()) return Text::SpawnBusy;
         const auto ped = invoke<Ped>(get_player, 0);
         if (!ped.IsValid() || !invoke<bool>(exists, ped)) return Text::LocalPlayerNotReady;
@@ -996,8 +997,9 @@ bool spawn(std::size_t preset, float distance, bool enter_when_ready, bool unloc
         work.model = model;
         work.enter_when_ready = enter_when_ready;
         work.unlock_when_ready = unlock_when_ready;
-        // Photos show the vehicle side-on instead of from behind.
-        work.heading = photo ? angle + 1.5707963f : angle;
+        // Photos turn the vehicle relative to the player: 0 shows its rear, 90 has it facing
+        // the player's left, 180 shows its front and 270 has it facing right.
+        work.heading = photo ? angle + photo_heading_degrees * 0.017453293f : angle;
         work.target = {position.x - std::sin(angle) * distance,
             position.y + std::cos(angle) * distance, position.z + 1.0f};
         work.started = GetTickCount64();
