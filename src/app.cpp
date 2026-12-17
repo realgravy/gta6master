@@ -9,6 +9,7 @@
 #include "player_progress.hpp"
 #include "vehicle_spawn.hpp"
 #include "focus_lock.hpp"
+#include "vehicle_pictures.hpp"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -110,6 +111,7 @@ public:
     explicit Menu(HINSTANCE instance) : instance_(instance) {}
     ~Menu() {
         trainer_features::set_menu_window(nullptr);
+        pictures_.shutdown();
         if (dx11_ready_) ImGui_ImplDX11_Shutdown();
         if (win32_ready_) ImGui_ImplWin32_Shutdown();
         if (context_) ImGui::DestroyContext(context_);
@@ -237,6 +239,8 @@ public:
         style.ScaleAllSizes(dpi_scale_);
         win32_ready_ = ImGui_ImplWin32_Init(window_);
         dx11_ready_ = win32_ready_ && ImGui_ImplDX11_Init(device_.Get(), device_context_.Get());
+        if (dx11_ready_) pictures_.initialize(device_.Get());
+        seen_spawn_serial_ = vehicle_spawn::spawned_vehicle_serial();
         return dx11_ready_;
     }
 
@@ -256,6 +260,7 @@ public:
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            if (handle_picture_capture(game)) continue;
             // Infinite Focus switched by a Lua script: the hook belongs to this thread.
             if (!focus_lock::apply_request()) game_features::report_status(Text::InfiniteFocusFailed);
             const auto foreground = GetForegroundWindow();
@@ -325,6 +330,17 @@ private:
         if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehicleSpeedometerOverlay",
                 RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
             overlay_enabled_ = value != 0;
+
+        value = 1;
+        size = sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehiclePictureGrid",
+                RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
+            picture_grid_ = value != 0;
+        value = 1;
+        size = sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehiclePictureAutoCapture",
+                RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
+            picture_auto_capture_ = value != 0;
 
         const auto load_hotkey = [](const wchar_t* name, UINT fallback) {
             DWORD stored{};
@@ -424,6 +440,136 @@ private:
         buffer_width_ = width;
         buffer_height_ = height;
         return true;
+    }
+
+    void schedule_picture_capture(std::size_t preset, ULONGLONG delay_ms) {
+        if (preset == 0 || capture_at_) return;
+        capture_preset_ = preset;
+        capture_at_ = GetTickCount64() + delay_ms;
+        capture_hidden_ = false;
+    }
+
+    // Takes a vehicle picture in two steps: hide the trainer windows, then grab the game view a
+    // moment later so the menu is not in the shot. Returns true while the menu should not redraw.
+    bool handle_picture_capture(HWND game) {
+        const auto serial = vehicle_spawn::spawned_vehicle_serial();
+        if (serial != seen_spawn_serial_) {
+            seen_spawn_serial_ = serial;
+            const auto preset = vehicle_spawn::last_spawned_preset();
+            // Give the game a moment to draw the new vehicle before taking its picture.
+            if (picture_auto_capture_ && preset > 0 &&
+                !pictures_.has(vehicle_spawn::preset_internal_name(preset)))
+                schedule_picture_capture(preset, 1800);
+        }
+        if (!capture_at_) return false;
+        const auto now = GetTickCount64();
+        if (now < capture_at_) return capture_hidden_;
+        if (!capture_hidden_) {
+            capture_reopen_menu_ = IsWindowVisible(window_) && !overlay_active_;
+            capture_reopen_overlay_ = IsWindowVisible(window_) && overlay_active_;
+            if (IsWindowVisible(window_)) {
+                const bool focused = GetForegroundWindow() == window_;
+                overlay_active_ = false;
+                ShowWindow(window_, SW_HIDE);
+                if (focused) SetForegroundWindow(game);
+            }
+            capture_hidden_ = true;
+            capture_at_ = now + 300;
+            return true;
+        }
+        const auto preset = capture_preset_;
+        capture_at_ = 0;
+        capture_hidden_ = false;
+        bool saved = false;
+        if (IsWindow(game) && !IsIconic(game) && GetForegroundWindow() == game) {
+            saved = pictures_.capture(game, vehicle_spawn::preset_internal_name(preset));
+        } else {
+            gta6master_log::write("Vehicle picture skipped: the game window was not in front.");
+        }
+        game_features::report_status(saved ? Text::VehiclePictureSaved : Text::VehiclePictureFailed);
+        if (capture_reopen_menu_) open(game);
+        else if (capture_reopen_overlay_) show_speedometer_overlay(game);
+        return false;
+    }
+
+    // Draws a picture scaled to fit the box, or a placeholder when there is none yet.
+    void draw_picture_box(const char* internal_name, ImVec2 size, bool selected, const char* caption) {
+        auto* draw = ImGui::GetWindowDrawList();
+        const ImVec2 min = ImGui::GetCursorScreenPos();
+        const ImVec2 max(min.x + size.x, min.y + size.y);
+        const float rounding = 6.0f * dpi_scale_;
+        draw->AddRectFilled(min, max, IM_COL32(18, 24, 32, 255), rounding);
+        const auto picture = pictures_.get(internal_name);
+        if (picture) {
+            const float scale = std::min(size.x / picture.width, size.y / picture.height);
+            const ImVec2 image_size(picture.width * scale, picture.height * scale);
+            const ImVec2 image_min(min.x + (size.x - image_size.x) * 0.5f, min.y + (size.y - image_size.y) * 0.5f);
+            draw->AddImageRounded(ImTextureRef(picture.texture), image_min,
+                ImVec2(image_min.x + image_size.x, image_min.y + image_size.y), ImVec2(0, 0), ImVec2(1, 1),
+                IM_COL32_WHITE, rounding);
+        } else if (caption && *caption) {
+            const auto text_size = ImGui::CalcTextSize(caption, nullptr, false, size.x - 12.0f);
+            draw->AddText(nullptr, 0.0f, ImVec2(min.x + std::max(6.0f, (size.x - text_size.x) * 0.5f),
+                min.y + (size.y - text_size.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_TextDisabled), caption,
+                nullptr, size.x - 12.0f);
+        }
+        draw->AddRect(min, max, selected ? IM_COL32(71, 196, 209, 255) : IM_COL32(44, 54, 69, 255),
+            rounding, 0, selected ? 2.5f * dpi_scale_ : 1.0f);
+        ImGui::Dummy(size);
+    }
+
+    void draw_vehicle_picture_grid(const std::vector<std::size_t>& models) {
+        const auto text = [this](Text key) { return i18n::utf8(language_, key); };
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const float card_width = 168.0f * dpi_scale_;
+        const float image_height = card_width * 9.0f / 16.0f;
+        const float line = ImGui::GetTextLineHeight();
+        const float card_height = image_height + line * 2.0f + 6.0f * dpi_scale_;
+        const float grid_height = std::min(card_height * 2.6f + spacing * 3.0f,
+            std::max(card_height + spacing * 2.0f, ImGui::GetIO().DisplaySize.y * 0.45f));
+        if (!ImGui::BeginChild("vehicle-picture-grid", ImVec2(0, grid_height), ImGuiChildFlags_Borders)) {
+            ImGui::EndChild();
+            return;
+        }
+        const float available = ImGui::GetContentRegionAvail().x;
+        const int columns = std::max(1, static_cast<int>((available + spacing) / (card_width + spacing)));
+        const int rows = static_cast<int>((models.size() + columns - 1) / columns);
+        if (models.empty()) ImGui::TextDisabled("%s", text(Text::SpawnNoMatches));
+        ImGuiListClipper clipper;
+        clipper.Begin(rows, card_height + ImGui::GetStyle().ItemSpacing.y);
+        while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                for (int column = 0; column < columns; ++column) {
+                    const auto item = static_cast<std::size_t>(row * columns + column);
+                    if (item >= models.size()) break;
+                    const auto index = models[item];
+                    if (column > 0) ImGui::SameLine(0.0f, spacing);
+                    ImGui::PushID(static_cast<int>(index));
+                    ImGui::BeginGroup();
+                    const ImVec2 card_min = ImGui::GetCursorScreenPos();
+                    if (ImGui::InvisibleButton("card", ImVec2(card_width, card_height))) spawn_preset_ = index;
+                    const bool hovered = ImGui::IsItemHovered();
+                    if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && vehicle_spawn::available() &&
+                        !vehicle_spawn::busy() && !vehicle_spawn::unlock_pending())
+                        vehicle_spawn::spawn(index, spawn_distance_, spawn_enter_vehicle_, spawn_unlocked_);
+                    if (hovered) ImGui::SetTooltip("%s\n%s", vehicle_spawn::preset_internal_name(index),
+                        text(Text::VehiclePictureCardHint));
+                    ImGui::SetCursorScreenPos(card_min);
+                    draw_picture_box(vehicle_spawn::preset_internal_name(index), ImVec2(card_width, image_height),
+                        spawn_preset_ == index, text(Text::VehiclePictureMissingShort));
+                    ImGui::PushTextWrapPos(card_min.x + card_width);
+                    const char* name = vehicle_spawn::preset_name(index, language_);
+                    if (spawn_preset_ == index) ImGui::TextColored(ImVec4(0.42f, 0.86f, 0.90f, 1.0f), "%s", name);
+                    else ImGui::TextUnformatted(name);
+                    ImGui::PopTextWrapPos();
+                    ImGui::SetCursorScreenPos(card_min);
+                    ImGui::Dummy(ImVec2(card_width, card_height));
+                    ImGui::EndGroup();
+                    ImGui::PopID();
+                }
+            }
+        }
+        ImGui::EndChild();
     }
 
     void show_speedometer_overlay(HWND game) {
@@ -1138,9 +1284,10 @@ private:
                 vehicle_spawn::preset_matches(index, spawn_search_);
         };
         const auto model_count = vehicle_spawn::preset_count();
-        unsigned matching_models{};
+        std::vector<std::size_t> matching_list;
         for (std::size_t i = 1; i < model_count; ++i)
-            if (matches(i)) ++matching_models;
+            if (matches(i)) matching_list.push_back(i);
+        const auto matching_models = static_cast<unsigned>(matching_list.size());
         ImGui::TextDisabled(text(Text::SpawnModelCount), matching_models,
             static_cast<unsigned>(model_count - 1));
         ImGui::BeginDisabled(!vehicle_spawn::runtime_catalog_available() ||
@@ -1162,18 +1309,54 @@ private:
                 ImGuiComboFlags_HeightLarge)) {
             if (ImGui::Selectable(text(Text::SpawnCurrentModel), spawn_preset_ == 0)) spawn_preset_ = 0;
             ImGui::Separator();
-            for (std::size_t i = 1; i < model_count; ++i) {
-                if (!matches(i)) continue;
-                ImGui::PushID(static_cast<int>(i));
-                if (ImGui::Selectable(vehicle_spawn::preset_name(i, language_), spawn_preset_ == i)) spawn_preset_ = i;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", vehicle_spawn::preset_internal_name(i));
-                if (spawn_preset_ == i) ImGui::SetItemDefaultFocus();
-                ImGui::PopID();
+            const float thumb_height = ImGui::GetTextLineHeight() * 1.9f;
+            const float thumb_width = thumb_height * 16.0f / 9.0f;
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(matching_list.size()), thumb_height + ImGui::GetStyle().ItemSpacing.y);
+            while (clipper.Step()) {
+                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                    const auto i = matching_list[static_cast<std::size_t>(row)];
+                    ImGui::PushID(static_cast<int>(i));
+                    const ImVec2 row_start = ImGui::GetCursorScreenPos();
+                    if (ImGui::Selectable("##model", spawn_preset_ == i, 0, ImVec2(0, thumb_height))) spawn_preset_ = i;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", vehicle_spawn::preset_internal_name(i));
+                    if (spawn_preset_ == i) ImGui::SetItemDefaultFocus();
+                    const ImVec2 row_end = ImGui::GetCursorScreenPos();
+                    ImGui::SetCursorScreenPos(row_start);
+                    draw_picture_box(vehicle_spawn::preset_internal_name(i), ImVec2(thumb_width, thumb_height), false, "");
+                    ImGui::SetCursorScreenPos(ImVec2(row_start.x + thumb_width + ImGui::GetStyle().ItemInnerSpacing.x * 2.0f,
+                        row_start.y + (thumb_height - ImGui::GetTextLineHeight()) * 0.5f));
+                    ImGui::TextUnformatted(vehicle_spawn::preset_name(i, language_));
+                    ImGui::SetCursorScreenPos(row_end);
+                    ImGui::PopID();
+                }
             }
             if (!matching_models) ImGui::TextDisabled("%s", text(Text::SpawnNoMatches));
             ImGui::EndCombo();
         }
+        if (ImGui::Checkbox(text(Text::VehiclePictureGrid), &picture_grid_))
+            save_preference(L"VehiclePictureGrid", picture_grid_ ? 1u : 0u);
+        if (picture_grid_) draw_vehicle_picture_grid(matching_list);
         ImGui::TextWrapped(text(Text::SpawnSelected), vehicle_spawn::preset_name(spawn_preset_, language_));
+        if (spawn_preset_ > 0) {
+            const float preview_width = std::min(ImGui::GetContentRegionAvail().x, 360.0f * dpi_scale_);
+            draw_picture_box(vehicle_spawn::preset_internal_name(spawn_preset_),
+                ImVec2(preview_width, preview_width * 9.0f / 16.0f), false, text(Text::VehiclePictureMissing));
+        }
+        ImGui::BeginDisabled(spawn_preset_ == 0 || capture_at_ != 0);
+        if (ImGui::Button(text(pictures_.has(vehicle_spawn::preset_internal_name(spawn_preset_)) ?
+                Text::VehiclePictureRetake : Text::VehiclePictureTake)))
+            schedule_picture_capture(spawn_preset_, 0);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", text(Text::VehiclePictureTakeHelp));
+        ImGui::SameLine();
+        if (ImGui::Button(text(Text::VehiclePictureOpenFolder)) && !pictures_.open_folder())
+            game_features::report_status(Text::ActionFailed);
+        ImGui::SameLine();
+        ImGui::TextDisabled(text(Text::VehiclePictureCount), static_cast<unsigned>(pictures_.count()));
+        if (ImGui::Checkbox(text(Text::VehiclePictureAutoCapture), &picture_auto_capture_))
+            save_preference(L"VehiclePictureAutoCapture", picture_auto_capture_ ? 1u : 0u);
         ImGui::BeginDisabled(!vehicle_spawn::available() || vehicle_spawn::busy() || vehicle_spawn::unlock_pending());
         ImGui::BeginDisabled(!vehicle_spawn::seat_available());
         ImGui::Checkbox(text(Text::EnterSpawnedVehicle), &spawn_enter_vehicle_);
@@ -1530,6 +1713,7 @@ private:
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
+        pictures_.begin_frame();
         if (overlay_active_) {
             ImGui::SetNextWindowPos(ImVec2(0, 0));
             ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
@@ -1733,6 +1917,15 @@ private:
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> device_context_;
     ComPtr<ID3D11RenderTargetView> target_;
+    vehicle_pictures::Library pictures_;
+    bool picture_grid_{true};
+    bool picture_auto_capture_{true};
+    std::uint32_t seen_spawn_serial_{};
+    ULONGLONG capture_at_{};
+    std::size_t capture_preset_{};
+    bool capture_hidden_{};
+    bool capture_reopen_menu_{};
+    bool capture_reopen_overlay_{};
 };
 
 DWORD run_session(HINSTANCE instance) {

@@ -2,6 +2,7 @@
 #include "i18n.hpp"
 #include "native_invoker.hpp"
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <vector>
 
@@ -19,6 +20,9 @@ bool nearby_vehicles(float x, float y, float z, float radius, bool skip_current,
     std::vector<native_invoker::Entity>& result);
 bool engine_condition(native_invoker::Entity vehicle, float& current, float& maximum) noexcept;
 bool busy() noexcept;
+// Counts spawns that produced a vehicle; last_spawned_preset() is the preset used by the latest one.
+std::uint32_t spawned_vehicle_serial() noexcept;
+std::size_t last_spawned_preset() noexcept;
 std::size_t preset_count();
 // Index 0 copies the occupied model; indices 1..N use the embedded catalog.
 const char* preset_name(std::size_t index, i18n::Language language);

@@ -122,6 +122,7 @@ struct Pool {
 };
 static_assert(sizeof(Pool) == 0x38 && offsetof(Pool, slots) == 0x28);
 struct Work {
+    std::size_t preset{};
     Ped ped{};
     std::uint64_t model{};
     Vector3 target{};
@@ -138,6 +139,8 @@ struct Work {
     std::vector<std::uint32_t> before;
 } work;
 std::atomic<bool> active{};
+std::atomic<std::size_t> last_spawned{};
+std::atomic<std::uint32_t> spawned_serial{};
 std::atomic<bool> unlock_active{};
 struct WarpWork {
     Ped ped{};
@@ -553,6 +556,11 @@ Entity guid(std::uintptr_t entity) noexcept {
     return result;
 }
 void finish(Text status) {
+    if (status == Text::SpawnDetected || status == Text::SpawnPostprocessApplied ||
+        status == Text::SpawnPostprocessUnconfirmed) {
+        last_spawned.store(work.preset);
+        spawned_serial.fetch_add(1);
+    }
     if (work.model) invoke<void>(model_release, work.model);
     work = {};
     active.store(false);
@@ -788,6 +796,8 @@ bool postprocess_complete(Entity vehicle, Ped ped, bool unlock_requested, bool s
     return true;
 }
 bool busy() noexcept { return active.load(); }
+std::uint32_t spawned_vehicle_serial() noexcept { return spawned_serial.load(); }
+std::size_t last_spawned_preset() noexcept { return last_spawned.load(); }
 std::size_t preset_count() {
     std::lock_guard lock(runtime_presets_mutex);
     return std::size(presets) + runtime_presets.size() + 1;
@@ -930,6 +940,7 @@ bool spawn(std::size_t preset, float distance, bool enter_when_ready, bool unloc
         const auto angle = invoke<float>(heading, ped);
         if (!finite(position) || !std::isfinite(angle)) return Text::ActionFailed;
         work = {};
+        work.preset = preset;
         work.ped = ped;
         work.model = model;
         work.enter_when_ready = enter_when_ready;

@@ -78,7 +78,7 @@ add_executable(gta6master_cli src/loader.cpp)
 set_target_properties(gta6master_cli PROPERTIES OUTPUT_NAME gta6master-cli)
 add_library(gta6master_module SHARED src/app.cpp src/native_invoker.cpp src/game_features.cpp src/logger.cpp src/lua_scripts.cpp
     src/process_memory.cpp src/saved_locations.cpp src/world_features.cpp src/trainer_features.cpp src/player_progress.cpp
-    src/vehicle_spawn.cpp src/focus_lock.cpp src/fault_guard.cpp
+    src/vehicle_spawn.cpp src/vehicle_pictures.cpp src/focus_lock.cpp src/fault_guard.cpp
     "${imgui_SOURCE_DIR}/imgui.cpp"
     "${imgui_SOURCE_DIR}/imgui_draw.cpp"
     "${imgui_SOURCE_DIR}/imgui_tables.cpp"
@@ -88,7 +88,10 @@ add_library(gta6master_module SHARED src/app.cpp src/native_invoker.cpp src/game
 )
 set_target_properties(gta6master_module PROPERTIES OUTPUT_NAME gta6master)
 target_include_directories(gta6master_module PRIVATE "${imgui_SOURCE_DIR}")
-target_link_libraries(gta6master_module PRIVATE d3d11 dxgi dwmapi minhook lua54 gta6master_i18n)
+target_link_libraries(gta6master_module PRIVATE d3d11 dxgi dwmapi windowscodecs ole32 shell32 minhook lua54 gta6master_i18n)
+if(MINGW)
+    target_link_libraries(gta6master_module PRIVATE uuid)
+endif()
 add_dependencies(gta6master_app gta6master_module)
 add_dependencies(gta6master_cli gta6master_module)
 
