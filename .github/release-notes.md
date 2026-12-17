@@ -10,3 +10,5 @@ Windows x64 build of this fork of [oakboat/gta6master](https://github.com/oakboa
 **How to use:** unzip, start the game, then run `gta6master.exe`. It injects into vodka.exe by itself after about 8 seconds. Press Insert or Home in the game to open the menu.
 
 See **Known issues** in the README for the vodka F7 first-person bug.
+
+**Linux:** there is no separate Linux build, from the original project or from this fork. The trainer injects a Windows DLL into the Windows game process. On Linux, run this same zip inside the same Wine or Proton prefix as the game. This works the same way as the original project, but it is untested here.
