@@ -26,6 +26,8 @@ std::size_t last_spawned_preset() noexcept;
 // Deletes the vehicle from the latest successful spawn, if it still exists.
 bool delete_last_spawned_available() noexcept;
 bool delete_last_spawned_vehicle();
+// Hides the player character during the photo session so it is not in the pictures.
+bool set_player_hidden(bool hidden);
 std::size_t preset_count();
 // Index 0 copies the occupied model; indices 1..N use the embedded catalog.
 const char* preset_name(std::size_t index, i18n::Language language);
@@ -40,7 +42,8 @@ std::size_t runtime_catalog_count();
 bool refresh_runtime_catalog();
 [[nodiscard]] bool collect_nearby_vehicle_models_available() noexcept;
 bool collect_nearby_vehicle_models();
-bool spawn(std::size_t preset, float distance, bool enter_when_ready = false, bool unlock_when_ready = false);
+bool spawn(std::size_t preset, float distance, bool enter_when_ready = false, bool unlock_when_ready = false,
+    bool photo = false);
 bool cancel();
 void tick(); // Script thread only.
 void shutdown(); // Script thread only; submitted requests remain owned by the game.

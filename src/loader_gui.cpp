@@ -1,3 +1,5 @@
+#include <unordered_set>
+#include <unordered_map>
 #include <cwctype>
 #include "i18n.hpp"
 #include "process_windows.hpp"
@@ -30,6 +32,13 @@ constexpr int ID_QQ_GROUP = 106;
 constexpr int ID_LANGUAGE_SYSTEM = 107;
 constexpr int ID_LANGUAGE_ENGLISH = 108;
 constexpr int ID_LANGUAGE_CHINESE = 109;
+constexpr int ID_AUTO_INJECT = 110;
+// The game runner the loader injects into on its own once its window has been up for a moment.
+constexpr wchar_t auto_inject_process[] = L"vodka.exe";
+constexpr ULONGLONG auto_inject_delay_ms = 8000;
+#ifndef GTA6MASTER_VERSION
+#define GTA6MASTER_VERSION "dev"
+#endif
 constexpr UINT TIMER_REFRESH = 1;
 constexpr UINT WM_OPERATION_COMPLETE = WM_APP + 2;
 
@@ -48,6 +57,28 @@ bool busy{};
 bool attaching{};
 std::atomic<bool> closing{};
 std::atomic<bool> operation_finished{};
+HMENU options_menu{};
+bool auto_inject = true;
+std::unordered_map<DWORD, ULONGLONG> game_first_seen;
+std::unordered_set<DWORD> auto_inject_handled;
+
+bool load_auto_inject() {
+    DWORD value = 1, size = sizeof(value);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"AutoInject", RRF_RT_REG_DWORD, nullptr, &value, &size);
+    return value != 0;
+}
+
+void save_auto_inject(bool enabled) {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\gta6master", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+            nullptr) != ERROR_SUCCESS) return;
+    const DWORD value = enabled ? 1 : 0;
+    RegSetValueExW(key, L"AutoInject", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+}
+
+std::wstring window_title();
+void begin_operation(bool attach);
 std::thread operation_thread;
 
 struct OperationResult {
@@ -217,6 +248,26 @@ void refresh_targets() {
         if (target.pid == previous_pid) restore_selection = row;
         ++row;
     }
+    // Inject into the game by itself once, when its window has been up long enough to finish loading.
+    int auto_row = -1;
+    if (auto_inject) {
+        const auto now = GetTickCount64();
+        int index = 0;
+        for (const auto& target : targets) {
+            std::wstring name = target.process_name;
+            for (auto& c : name) c = static_cast<wchar_t>(towlower(c));
+            if (name == auto_inject_process) {
+                if (gta6master_loaded(target.pid)) {
+                    auto_inject_handled.insert(target.pid); // Never re-inject after a manual unload.
+                } else if (!auto_inject_handled.count(target.pid) && auto_row < 0) {
+                    const auto first_seen = game_first_seen.try_emplace(target.pid, now).first->second;
+                    if (now - first_seen >= auto_inject_delay_ms) auto_row = index;
+                }
+            }
+            ++index;
+        }
+    }
+    if (auto_row >= 0 && auto_row < row) restore_selection = auto_row;
     if (restore_selection < 0 && row > 0) restore_selection = 0;
     if (restore_selection >= 0) {
         ListView_SetItemState(target_list, restore_selection, LVIS_SELECTED | LVIS_FOCUSED,
@@ -225,6 +276,10 @@ void refresh_targets() {
     }
     update_selection();
     if (targets.empty()) SetWindowTextW(status_text, text(Text::NoTargets));
+    if (auto_row >= 0 && auto_row < row) {
+        auto_inject_handled.insert(targets[static_cast<std::size_t>(auto_row)].pid);
+        begin_operation(true);
+    }
 }
 
 void begin_operation(bool attach) {
@@ -307,7 +362,18 @@ void set_menu_label(HMENU menu, UINT item, bool by_position, Text key) {
     SetMenuItemInfoW(menu, item, by_position, &info);
 }
 
+std::wstring window_title() {
+    std::wstring title = text(Text::AppTitle);
+    const std::string version = GTA6MASTER_VERSION;
+    title += L" (vehicle pictures build " + std::wstring(version.begin(), version.end()) + L")";
+    return title;
+}
+
 void update_language_menu() {
+    CheckMenuItem(options_menu, ID_AUTO_INJECT, MF_BYCOMMAND | (auto_inject ? MF_CHECKED : MF_UNCHECKED));
+    set_menu_label(GetMenu(main_window), 1, true, Text::OptionsMenu);
+    set_menu_label(options_menu, ID_AUTO_INJECT, false, Text::AutoInjectMenu);
+    SetWindowTextW(main_window, window_title().c_str());
     const auto checked = preference == Preference::System ? ID_LANGUAGE_SYSTEM :
         preference == Preference::English ? ID_LANGUAGE_ENGLISH : ID_LANGUAGE_CHINESE;
     CheckMenuRadioItem(language_menu, ID_LANGUAGE_SYSTEM, ID_LANGUAGE_CHINESE, checked, MF_BYCOMMAND);
@@ -439,6 +505,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     case ID_LANGUAGE_SYSTEM: change_language(Preference::System); return 0;
                     case ID_LANGUAGE_ENGLISH: change_language(Preference::English); return 0;
                     case ID_LANGUAGE_CHINESE: change_language(Preference::SimplifiedChinese); return 0;
+                    case ID_AUTO_INJECT:
+                        auto_inject = !auto_inject;
+                        save_auto_inject(auto_inject);
+                        update_language_menu();
+                        return 0;
                 }
             }
             return 0;
@@ -481,11 +552,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         !AppendMenuW(language_menu, MF_STRING, ID_LANGUAGE_SYSTEM, text(Text::FollowSystem)) ||
         !AppendMenuW(language_menu, MF_STRING, ID_LANGUAGE_ENGLISH, text(Text::English)) ||
         !AppendMenuW(language_menu, MF_STRING, ID_LANGUAGE_CHINESE, text(Text::SimplifiedChinese)) ||
-        !AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(language_menu), text(Text::LanguageMenu))) {
+        !AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(language_menu), text(Text::LanguageMenu)) ||
+        !(options_menu = CreatePopupMenu()) ||
+        !AppendMenuW(options_menu, MF_STRING, ID_AUTO_INJECT, text(Text::AutoInjectMenu)) ||
+        !AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(options_menu), text(Text::OptionsMenu))) {
         if (language_menu) DestroyMenu(language_menu);
         if (menu_bar) DestroyMenu(menu_bar);
         return 1;
     }
+    auto_inject = load_auto_inject();
     main_window = CreateWindowExW(0, window_class.lpszClassName,
         text(Text::AppTitle), WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 820, 580, nullptr, menu_bar, instance, nullptr);

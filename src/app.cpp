@@ -339,6 +339,12 @@ private:
                 RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
             picture_auto_capture_ = value != 0;
 
+        value = 14;
+        size = sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehiclePhotoDistance",
+                RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS && value >= 8 && value <= 30)
+            photo_distance_ = static_cast<float>(value);
+
         const auto load_hotkey = [](const wchar_t* name, UINT fallback) {
             DWORD stored{};
             DWORD stored_size = sizeof(stored);
@@ -349,8 +355,22 @@ private:
             return found == std::end(menu_hotkey_options) ? fallback : static_cast<UINT>(stored);
         };
         menu_hotkey_primary_ = load_hotkey(L"MenuHotkeyPrimary", VK_INSERT);
-        menu_hotkey_secondary_ = load_hotkey(L"MenuHotkeySecondary", VK_F5);
-        waypoint_hotkey_ = load_hotkey(L"WaypointHotkey", VK_F6);
+        menu_hotkey_secondary_ = load_hotkey(L"MenuHotkeySecondary", VK_HOME);
+        waypoint_hotkey_ = load_hotkey(L"WaypointHotkey", VK_END);
+        // One-time switch to the new defaults (Insert/Home for the menu, End for the waypoint).
+        DWORD defaults_version{};
+        DWORD defaults_size = sizeof(defaults_version);
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"HotkeyDefaultsVersion",
+            RRF_RT_REG_DWORD, nullptr, &defaults_version, &defaults_size);
+        if (defaults_version < 2) {
+            menu_hotkey_primary_ = VK_INSERT;
+            menu_hotkey_secondary_ = VK_HOME;
+            waypoint_hotkey_ = VK_END;
+            save_preference(L"MenuHotkeyPrimary", menu_hotkey_primary_);
+            save_preference(L"MenuHotkeySecondary", menu_hotkey_secondary_);
+            save_preference(L"WaypointHotkey", waypoint_hotkey_);
+            save_preference(L"HotkeyDefaultsVersion", 2);
+        }
         if (menu_hotkey_primary_ == menu_hotkey_secondary_) {
             const auto replacement = std::find_if(std::begin(menu_hotkey_options), std::end(menu_hotkey_options),
                 [this](UINT key) { return key != menu_hotkey_primary_; });
@@ -493,7 +513,7 @@ private:
     void start_photo_session(HWND game, std::vector<std::size_t> models) {
         photo_queue_.clear();
         for (const auto index : models)
-            if (!pictures_.has(vehicle_spawn::preset_internal_name(index))) photo_queue_.push_back(index);
+            if (photo_retake_ || !pictures_.has(vehicle_spawn::preset_internal_name(index))) photo_queue_.push_back(index);
         photo_next_ = 0;
         photo_saved_ = 0;
         photo_state_ = photo_queue_.empty() ? PhotoState::Idle : PhotoState::Spawn;
@@ -501,12 +521,15 @@ private:
         if (photo_state_ == PhotoState::Idle) return;
         gta6master_log::write("Vehicle photo session started for " + std::to_string(photo_queue_.size()) + " vehicles.");
         close(game, false); // Keep the menu out of the way until the session ends.
+        vehicle_spawn::set_player_hidden(true);
     }
 
     void stop_photo_session(Text status) {
         if (photo_state_ == PhotoState::Idle) return;
         if (photo_state_ == PhotoState::WaitSpawn && vehicle_spawn::busy()) vehicle_spawn::cancel();
         photo_state_ = PhotoState::Idle;
+        vehicle_spawn::delete_last_spawned_vehicle();
+        vehicle_spawn::set_player_hidden(false);
         gta6master_log::write("Vehicle photo session ended. pictures saved=" + std::to_string(photo_saved_));
         game_features::report_status(status);
     }
@@ -533,7 +556,7 @@ private:
             const auto preset = photo_queue_[photo_next_];
             photo_serial_ = vehicle_spawn::spawned_vehicle_serial();
             photo_started_ = now;
-            if (!vehicle_spawn::spawn(preset, spawn_distance_, false, false)) {
+            if (!vehicle_spawn::spawn(preset, photo_distance_, false, false, true)) {
                 ++photo_next_;
                 photo_wait_until_ = now + 250;
                 return;
@@ -1416,11 +1439,17 @@ private:
         } else {
             unsigned missing{};
             for (const auto index : matching_list)
-                if (!pictures_.has(vehicle_spawn::preset_internal_name(index))) ++missing;
+                if (photo_retake_ || !pictures_.has(vehicle_spawn::preset_internal_name(index))) ++missing;
+            ImGui::Checkbox(text(Text::VehiclePhotoRetake), &photo_retake_);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(160.0f * dpi_scale_);
+            if (ImGui::SliderFloat(text(Text::VehiclePhotoDistance), &photo_distance_, 8.0f, 30.0f, "%.0f m"))
+                save_preference(L"VehiclePhotoDistance", static_cast<DWORD>(photo_distance_ + 0.5f));
             ImGui::BeginDisabled(!missing || !vehicle_spawn::available() || !vehicle_spawn::delete_last_spawned_available() ||
                 vehicle_spawn::busy() || capture_at_ != 0);
             char label[160]{};
-            std::snprintf(label, sizeof(label), text(Text::VehiclePhotoSessionStart), missing);
+            std::snprintf(label, sizeof(label), text(photo_retake_ ? Text::VehiclePhotoSessionStartAll :
+                Text::VehiclePhotoSessionStart), missing);
             if (ImGui::Button(label)) start_photo_session(game_, matching_list);
             ImGui::EndDisabled();
             ImGui::TextWrapped("%s", text(Text::VehiclePhotoSessionHelp));
@@ -1944,8 +1973,8 @@ private:
     bool spawn_unlocked_{};
     int speed_unit_{1};
     UINT menu_hotkey_primary_{VK_INSERT};
-    UINT menu_hotkey_secondary_{VK_F5};
-    UINT waypoint_hotkey_{VK_F6};
+    UINT menu_hotkey_secondary_{VK_HOME};
+    UINT waypoint_hotkey_{VK_END};
     const WeaponPreset* selected_weapon_{};
     int weapon_category_{-1};
     int weapon_ammo_amount_{30};
@@ -1998,6 +2027,8 @@ private:
     std::vector<std::size_t> photo_queue_;
     std::size_t photo_next_{};
     std::size_t photo_saved_{};
+    bool photo_retake_{};
+    float photo_distance_{14.0f};
     std::uint32_t photo_serial_{};
     ULONGLONG photo_started_{};
     ULONGLONG photo_wait_until_{};

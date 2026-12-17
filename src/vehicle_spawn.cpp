@@ -28,6 +28,9 @@ using trainer_features::Vector3;
 constexpr std::uint64_t get_player = 0x2DFE46C8D8A0DAA1, current_vehicle = 0xE5D157829F6B52FE;
 constexpr std::uint64_t set_ped_into_vehicle = 0xEE3A097B6582F6EB;
 constexpr std::uint64_t delete_entity = 0x18DF83E9A16B15F6;
+constexpr std::uint64_t place_on_ground = 0xFE1F80AD8D9CCCDA, set_velocity = 0x91692E90E3664484;
+constexpr std::uint64_t freeze_position = 0x294E68AB82610485, set_visible = 0x37B27ED0E86B4B03;
+constexpr std::uint64_t move_entity = 0xA3DF0FC3F6E71CA9;
 constexpr std::uint64_t ped_in_vehicle_seat = 0x011502588BA7C4E6;
 constexpr std::uint64_t set_vehicle_lock_state = 0xF8A2AA2669087595;
 constexpr std::uint64_t clear_vehicle_hotwire_a = 0xE0EF4FFB6A7C23C7;
@@ -124,6 +127,7 @@ struct Pool {
 static_assert(sizeof(Pool) == 0x38 && offsetof(Pool, slots) == 0x28);
 struct Work {
     std::size_t preset{};
+    bool photo{};
     Ped ped{};
     std::uint64_t model{};
     Vector3 target{};
@@ -561,6 +565,12 @@ void finish(Text status) {
     if (status == Text::SpawnDetected || status == Text::SpawnPostprocessApplied ||
         status == Text::SpawnPostprocessUnconfirmed) {
         last_vehicle = work.result_vehicle;
+        if (work.photo && last_vehicle.IsValid() && invoke<bool>(exists, last_vehicle)) {
+            // Settle the vehicle on its wheels and hold it still for its picture.
+            if (find_handler(place_on_ground)) invoke<bool>(place_on_ground, last_vehicle, true, std::int32_t{0}, false);
+            if (find_handler(set_velocity)) invoke<void>(set_velocity, last_vehicle, Vector3{});
+            if (find_handler(freeze_position)) invoke<void>(freeze_position, last_vehicle, true);
+        }
         last_spawned.store(work.preset);
         spawned_serial.fetch_add(1);
     }
@@ -804,15 +814,38 @@ std::size_t last_spawned_preset() noexcept { return last_spawned.load(); }
 bool delete_last_spawned_available() noexcept {
     return available() && find_handler(delete_entity);
 }
+bool set_player_hidden(bool hidden) {
+    if (!available() || !find_handler(set_visible)) return false;
+    return game_features::queue_action(Text::ActionQueued, [hidden] {
+        const auto ped = invoke<Ped>(get_player, 0);
+        if (!ped.IsValid() || !invoke<bool>(exists, ped)) return Text::LocalPlayerNotReady;
+        invoke<void>(set_visible, ped, !hidden);
+        return hidden ? Text::VehiclePhotoSessionRunning : Text::ActionQueued;
+    });
+}
 bool delete_last_spawned_vehicle() {
     if (!delete_last_spawned_available()) return false;
     return game_features::queue_action(Text::ActionQueued, [] {
         const auto vehicle = last_vehicle;
         last_vehicle = {};
         if (!vehicle.IsValid() || !invoke<bool>(exists, vehicle)) return Text::ActionFailed;
+        if (find_handler(freeze_position)) invoke<void>(freeze_position, vehicle, false);
         invoke<void>(delete_entity, vehicle);
-        gta6master_log::write("Deleted the last spawned vehicle after taking its picture.");
-        return invoke<bool>(exists, vehicle) ? Text::ActionFailed : Text::VehiclePhotoVehicleRemoved;
+        if (!invoke<bool>(exists, vehicle)) {
+            gta6master_log::write("Deleted the photographed vehicle.");
+            return Text::VehiclePhotoVehicleRemoved;
+        }
+        // The game keeps vehicles it owns. Hide it, park it far below the map and hold it there
+        // so it is out of the way until the game cleans it up.
+        if (find_handler(set_visible)) invoke<void>(set_visible, vehicle, false);
+        if (find_handler(move_entity)) {
+            auto position = invoke<Vector3>(coordinates, vehicle, true);
+            position.z -= 200.0f;
+            invoke<void>(move_entity, vehicle, position, 0.0f, false, std::int32_t{0}, 0.0f);
+        }
+        if (find_handler(freeze_position)) invoke<void>(freeze_position, vehicle, true);
+        gta6master_log::write("The game kept the photographed vehicle; it was hidden and moved below the map.");
+        return Text::VehiclePhotoVehicleRemoved;
     });
 }
 std::size_t preset_count() {
@@ -919,13 +952,13 @@ bool collect_nearby_vehicle_models() {
         return Text::RuntimeVehicleCatalogRefreshed;
     });
 }
-bool spawn(std::size_t preset, float distance, bool enter_when_ready, bool unlock_when_ready) {
+bool spawn(std::size_t preset, float distance, bool enter_when_ready, bool unlock_when_ready, bool photo) {
     if (!available() || busy() || (enter_when_ready && !seat_available()) ||
         (unlock_when_ready && !unlocked_spawn_available()) ||
         preset >= preset_count() || !std::isfinite(distance)) return false;
     distance = std::clamp(distance, 5.0f, 30.0f);
     return game_features::queue_action(Text::ActionQueued,
-        [preset, distance, enter_when_ready, unlock_when_ready] {
+        [preset, distance, enter_when_ready, unlock_when_ready, photo] {
         if (stopping || busy()) return Text::SpawnBusy;
         const auto ped = invoke<Ped>(get_player, 0);
         if (!ped.IsValid() || !invoke<bool>(exists, ped)) return Text::LocalPlayerNotReady;
@@ -958,11 +991,13 @@ bool spawn(std::size_t preset, float distance, bool enter_when_ready, bool unloc
         if (!finite(position) || !std::isfinite(angle)) return Text::ActionFailed;
         work = {};
         work.preset = preset;
+        work.photo = photo;
         work.ped = ped;
         work.model = model;
         work.enter_when_ready = enter_when_ready;
         work.unlock_when_ready = unlock_when_ready;
-        work.heading = angle;
+        // Photos show the vehicle side-on instead of from behind.
+        work.heading = photo ? angle + 1.5707963f : angle;
         work.target = {position.x - std::sin(angle) * distance,
             position.y + std::cos(angle) * distance, position.z + 1.0f};
         work.started = GetTickCount64();

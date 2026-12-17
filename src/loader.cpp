@@ -151,7 +151,7 @@ int attach(const Target& target) {
     }
     switch (static_cast<Startup>(session.data->startup)) {
         case Startup::Ready:
-            std::wcout << L"Attached to PID " << target.pid << L". Focus the game and press F5 or Insert.\n";
+            std::wcout << L"Attached to PID " << target.pid << L". Focus the game and press Insert or Home.\n";
             return 0;
         case Startup::InvalidWindow:
             return error(L"The game window became unavailable.");

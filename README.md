@@ -9,8 +9,8 @@ gta6master is an open-source GTA VI single-player trainer for Windows x64. The c
 The archive includes a Chinese quick-start guide covering player controls, language selection, updates, and troubleshooting. [Usage guide](使用说明.txt)
 
 1. Start VIctory and enter Story Mode. Run `gta6master.exe` with `gta6master.dll` in the same folder.
-2. Select the game window and click **Inject DLL**. If you have multiple windows, use the title and PID to select the right one.
-3. Return to the game and press **F5** or **Insert** to open the menu. Drag the title bar to move it. The **Settings** tab lets you rebind the two menu keys and waypoint teleport key. **Esc** closes the menu.
+2. Select the game window and click **Inject DLL**. With **Options → Inject into vodka.exe automatically** (on by default), the loader injects into `vodka.exe` by itself about eight seconds after its window appears, once per game process. The loader title shows the build date and version. Explorer, settings windows and launchers are refused. If you have multiple windows, use the title and PID to select the right one.
+3. Return to the game and press **Insert** or **Home** to open the menu (**End** teleports to the map waypoint). Drag the title bar to move it. The **Settings** tab lets you rebind the two menu keys and waypoint teleport key. **Esc** closes the menu.
 4. To unload the trainer while VIctory keeps running, select the loaded instance and click **Unload DLL**.
 
 The menu scales with Windows DPI and available screen space. Feature pages scroll independently, the tab bar remains navigable on narrower windows, and gameplay controls are grouped under section headings. A fixed footer keeps the latest action status visible while scrolling.
