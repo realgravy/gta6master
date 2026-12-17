@@ -14,6 +14,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <cstdio>
 #include <iterator>
@@ -611,6 +612,33 @@ private:
         case PhotoState::Idle:
             return;
         }
+    }
+
+    // Plain click previews one vehicle and clears the selection; Ctrl adds or removes one
+    // vehicle and Shift selects the range from the last clicked vehicle.
+    void click_vehicle(std::size_t index, const std::vector<std::size_t>& listed) {
+        const auto& io = ImGui::GetIO();
+        if (io.KeyShift && selection_anchor_) {
+            const auto from = std::find(listed.begin(), listed.end(), selection_anchor_);
+            const auto to = std::find(listed.begin(), listed.end(), index);
+            if (from != listed.end() && to != listed.end()) {
+                if (!io.KeyCtrl) selected_vehicles_.clear();
+                for (auto it = std::min(from, to); it <= std::max(from, to); ++it) selected_vehicles_.insert(*it);
+            }
+        } else if (io.KeyCtrl) {
+            // The first Ctrl-click also keeps the vehicle that was being previewed.
+            if (selected_vehicles_.empty() && spawn_preset_ > 0 && spawn_preset_ != index)
+                selected_vehicles_.insert(spawn_preset_);
+            if (!selected_vehicles_.erase(index)) selected_vehicles_.insert(index);
+            selection_anchor_ = index;
+        } else {
+            selected_vehicles_.clear();
+            selection_anchor_ = index;
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && vehicle_spawn::available() &&
+                !vehicle_spawn::busy() && !vehicle_spawn::unlock_pending())
+                vehicle_spawn::spawn(index, spawn_distance_, spawn_enter_vehicle_, spawn_unlocked_);
+        }
+        spawn_preset_ = index;
     }
 
     // Draws a picture scaled to fit the box, or a placeholder when there is none yet.
@@ -1398,13 +1426,10 @@ private:
                         ImGui::PushID(static_cast<int>(i));
                         const bool has_picture = pictures_.has(vehicle_spawn::preset_internal_name(i));
                         if (!has_picture) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                        if (ImGui::Selectable(vehicle_spawn::preset_name(i, language_), spawn_preset_ == i,
-                                ImGuiSelectableFlags_AllowDoubleClick)) {
-                            spawn_preset_ = i;
-                            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && vehicle_spawn::available() &&
-                                !vehicle_spawn::busy() && !vehicle_spawn::unlock_pending())
-                                vehicle_spawn::spawn(i, spawn_distance_, spawn_enter_vehicle_, spawn_unlocked_);
-                        }
+                        const bool marked = selected_vehicles_.count(i) != 0;
+                        if (ImGui::Selectable(vehicle_spawn::preset_name(i, language_), spawn_preset_ == i || marked,
+                                ImGuiSelectableFlags_AllowDoubleClick))
+                            click_vehicle(i, matching_list);
                         if (!has_picture) ImGui::PopStyleColor();
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", vehicle_spawn::preset_internal_name(i),
                             text(Text::VehiclePictureCardHint));
@@ -1413,6 +1438,8 @@ private:
                 }
             }
             ImGui::EndChild();
+            if (selected_vehicles_.empty()) ImGui::TextDisabled("%s", text(Text::VehicleSelectionHint));
+            else ImGui::Text(text(Text::VehicleSelectionCount), static_cast<unsigned>(selected_vehicles_.size()));
             ImGui::TableSetColumnIndex(1);
             if (ImGui::BeginChild("vehicle-picture", ImVec2(0, panel_height))) {
                 const float picture_width = ImGui::GetContentRegionAvail().x;
@@ -1432,6 +1459,28 @@ private:
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                     ImGui::SetTooltip("%s", text(Text::VehiclePictureTakeHelp));
+                ImGui::SameLine();
+                {
+                    std::vector<std::size_t> targets(selected_vehicles_.begin(), selected_vehicles_.end());
+                    if (targets.empty() && spawn_preset_ > 0) targets.push_back(spawn_preset_);
+                    unsigned deletable{};
+                    for (const auto index : targets)
+                        if (pictures_.has(vehicle_spawn::preset_internal_name(index))) ++deletable;
+                    char delete_label[96]{};
+                    if (selected_vehicles_.empty()) std::snprintf(delete_label, sizeof(delete_label), "%s",
+                        text(Text::VehiclePictureDelete));
+                    else std::snprintf(delete_label, sizeof(delete_label), text(Text::VehiclePictureDeleteSelected), deletable);
+                    ImGui::BeginDisabled(!deletable || capture_at_ != 0);
+                    if (ImGui::Button(delete_label)) {
+                        unsigned removed{};
+                        for (const auto index : targets)
+                            if (pictures_.remove(vehicle_spawn::preset_internal_name(index))) ++removed;
+                        game_features::report_status(removed ? Text::VehiclePictureDeleted : Text::ActionFailed);
+                    }
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip("%s", text(Text::VehiclePictureDeleteHelp));
+                }
                 ImGui::SameLine();
                 if (ImGui::Button(text(Text::VehiclePictureOpenFolder)) && !pictures_.open_folder())
                     game_features::report_status(Text::ActionFailed);
@@ -1481,13 +1530,33 @@ private:
             ImGui::SetNextItemWidth(200.0f * dpi_scale_);
             if (ImGui::SliderFloat(text(Text::VehiclePhotoRotation), &photo_angle_, 0.0f, 359.0f, "%.0f\xC2\xB0"))
                 save_preference(L"VehiclePhotoAngle", static_cast<DWORD>(photo_angle_ + 0.5f));
-            ImGui::BeginDisabled(!missing || !vehicle_spawn::available() || !vehicle_spawn::delete_last_spawned_available() ||
+            const bool use_selection = !selected_vehicles_.empty();
+            const auto run_count = use_selection ? static_cast<unsigned>(selected_vehicles_.size()) : missing;
+            ImGui::BeginDisabled(!run_count || !vehicle_spawn::available() || !vehicle_spawn::delete_last_spawned_available() ||
                 vehicle_spawn::busy() || capture_at_ != 0);
             char label[160]{};
-            std::snprintf(label, sizeof(label), text(photo_retake_ ? Text::VehiclePhotoSessionStartAll :
-                Text::VehiclePhotoSessionStart), missing);
-            if (ImGui::Button(label)) start_photo_session(game_, matching_list);
+            std::snprintf(label, sizeof(label), text(use_selection ? Text::VehiclePhotoSessionStartSelected :
+                photo_retake_ ? Text::VehiclePhotoSessionStartAll : Text::VehiclePhotoSessionStart), run_count);
+            if (ImGui::Button(label)) {
+                if (use_selection) {
+                    // Selected vehicles are photographed even when they already have a picture.
+                    std::vector<std::size_t> chosen;
+                    for (const auto index : matching_list) if (selected_vehicles_.count(index)) chosen.push_back(index);
+                    for (const auto index : selected_vehicles_)
+                        if (std::find(chosen.begin(), chosen.end(), index) == chosen.end()) chosen.push_back(index);
+                    const bool retake = photo_retake_;
+                    photo_retake_ = true;
+                    start_photo_session(game_, chosen);
+                    photo_retake_ = retake;
+                } else {
+                    start_photo_session(game_, matching_list);
+                }
+            }
             ImGui::EndDisabled();
+            if (use_selection) {
+                ImGui::SameLine();
+                if (ImGui::Button(text(Text::VehicleSelectionClear))) selected_vehicles_.clear();
+            }
             ImGui::TextWrapped("%s", text(Text::VehiclePhotoSessionHelp));
         }
         ImGui::BeginDisabled(!vehicle_spawn::available() || vehicle_spawn::busy() || vehicle_spawn::unlock_pending());
@@ -2064,6 +2133,8 @@ private:
     std::size_t photo_next_{};
     std::size_t photo_saved_{};
     bool photo_retake_{};
+    std::set<std::size_t> selected_vehicles_;
+    std::size_t selection_anchor_{};
     float photo_distance_{10.0f};
     float photo_angle_{90.0f};
     std::uint32_t photo_serial_{};

@@ -34,6 +34,8 @@ public:
 
     // Saves the game window's current view as the picture for this model.
     bool capture(HWND game, const char* internal_name);
+    // Moves every picture file of this model to the Recycle Bin.
+    bool remove(const char* internal_name);
     bool open_folder() const;
     const std::wstring& folder() const noexcept { return folder_; }
 

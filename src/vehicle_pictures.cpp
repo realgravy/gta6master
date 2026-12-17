@@ -328,6 +328,41 @@ bool Library::capture(HWND game, const char* internal_name) {
     return saved;
 }
 
+bool Library::remove(const char* internal_name) {
+    const auto name = key(internal_name);
+    if (name.empty() || folder_.empty()) return false;
+    // Collect every file for this model, whatever its extension, as a double-null-terminated list.
+    std::wstring paths;
+    WIN32_FIND_DATAW entry{};
+    const HANDLE find = FindFirstFileW((folder_ + L"\\*").c_str(), &entry);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const std::wstring file = entry.cFileName;
+            const auto dot = file.find_last_of(L'.');
+            if (dot == std::wstring::npos || key(narrow(file.substr(0, dot)).c_str()) != name) continue;
+            std::wstring extension = file.substr(dot);
+            for (auto& c : extension) c = static_cast<wchar_t>(std::towlower(c));
+            if (std::none_of(std::begin(extensions), std::end(extensions),
+                    [&](const wchar_t* known) { return extension == known; })) continue;
+            paths += folder_ + L"\\" + file;
+            paths.push_back(L'\0');
+        } while (FindNextFileW(find, &entry));
+        FindClose(find);
+    }
+    if (paths.empty()) return false;
+    paths.push_back(L'\0');
+    SHFILEOPSTRUCTW operation{};
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = paths.c_str();
+    operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    const bool removed = SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted;
+    textures_.erase(name);
+    rescan();
+    if (removed) gta6master_log::write("Moved vehicle picture " + name + " to the Recycle Bin.");
+    return removed;
+}
+
 bool Library::open_folder() const {
     if (!ensure_folder(folder_)) return false;
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", folder_.c_str(), nullptr, nullptr,
