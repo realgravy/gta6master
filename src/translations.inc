@@ -315,6 +315,8 @@ MESSAGE(VehicleSelectionHint, "Ctrl-click or Shift-click to select several vehic
 MESSAGE(VehicleSelectionCount, "%u selected", "已选 %u 辆")
 MESSAGE(VehicleSelectionClear, "Clear selection", "清除选择")
 MESSAGE(VehiclePhotoSessionStartSelected, "Take pictures of %u selected vehicles", "为选中的 %u 辆载具拍照")
+MESSAGE(VehiclePhotoOverlayCount, "Vehicle pictures: %u of %u (%u left)", "载具拍照：%u / %u（剩余 %u）")
+MESSAGE(VehiclePhotoOverlayStop, "Esc to stop", "按 Esc 停止")
 MESSAGE(VehicleClassSuper, "Super", "超跑")
 MESSAGE(VehicleClassSports, "Sports", "跑车")
 MESSAGE(VehicleClassSportsClassics, "Sports Classics", "经典跑车")

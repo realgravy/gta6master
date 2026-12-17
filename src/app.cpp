@@ -14,6 +14,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <optional>
 #include <set>
 #include <cmath>
 #include <cstdio>
@@ -497,7 +498,7 @@ private:
         if (now < capture_at_) return capture_hidden_;
         if (!capture_hidden_) {
             capture_reopen_menu_ = IsWindowVisible(window_) && !overlay_active_ && photo_state_ == PhotoState::Idle;
-            capture_reopen_overlay_ = IsWindowVisible(window_) && overlay_active_;
+            capture_reopen_overlay_ = IsWindowVisible(window_) && overlay_active_ && photo_state_ == PhotoState::Idle;
             if (IsWindowVisible(window_)) {
                 const bool focused = GetForegroundWindow() == window_;
                 overlay_active_ = false;
@@ -543,6 +544,11 @@ private:
         photo_state_ = PhotoState::Idle;
         capture_at_ = 0;
         capture_hidden_ = false;
+        if (overlay_active_ && IsWindowVisible(window_)) {
+            overlay_active_ = false;
+            ShowWindow(window_, SW_HIDE);
+            if (overlay_enabled_ && IsWindow(game_) && !IsIconic(game_)) show_speedometer_overlay(game_);
+        }
         vehicle_spawn::delete_last_spawned_vehicle();
         vehicle_spawn::set_player_hidden(false);
         gta6master_log::write("Vehicle photo session ended. pictures saved=" + std::to_string(photo_saved_));
@@ -552,6 +558,10 @@ private:
     // Spawns each queued vehicle ahead of the player, takes its picture and removes it again.
     void handle_photo_session(HWND game) {
         if (photo_state_ == PhotoState::Idle) return;
+        if (!capture_hidden_ && !IsWindowVisible(window_) && GetForegroundWindow() == game && !IsIconic(game)) {
+            show_photo_overlay(game);
+            draw();
+        }
         const auto now = GetTickCount64();
         if (now < photo_wait_until_) return;
         switch (photo_state_) {
@@ -665,6 +675,21 @@ private:
         draw->AddRect(min, max, selected ? IM_COL32(71, 196, 209, 255) : IM_COL32(44, 54, 69, 255),
             rounding, 0, selected ? 2.5f * dpi_scale_ : 1.0f);
         ImGui::Dummy(size);
+    }
+
+    // Small always-on-top progress panel for the photo run. It is hidden while each picture is taken.
+    void show_photo_overlay(HWND game) {
+        RECT bounds{};
+        if (!GetWindowRect(game, &bounds)) return;
+        const int overlay_width = static_cast<int>(440 * dpi_scale_);
+        const int overlay_height = static_cast<int>(76 * dpi_scale_);
+        if (!resize_window(overlay_width, overlay_height)) return;
+        overlay_active_ = true;
+        SetPropW(window_, L"gta6master.speedometer.overlay", reinterpret_cast<HANDLE>(1));
+        set_window_interactive(false);
+        const int x = bounds.left + (bounds.right - bounds.left - overlay_width) / 2;
+        const int y = bounds.top + static_cast<int>(24 * dpi_scale_);
+        SetWindowPos(window_, HWND_TOPMOST, x, y, overlay_width, overlay_height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
     void show_speedometer_overlay(HWND game) {
@@ -1922,13 +1947,22 @@ private:
             constexpr auto overlay_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs;
             ImGui::Begin("gta6master-speedometer", nullptr, overlay_flags);
-            if (const auto speed_kmh = trainer_features::current_vehicle_speed_kmh()) {
+            if (photo_state_ != PhotoState::Idle) {
+                const auto total = photo_queue_.size();
+                const auto current = std::min(photo_next_ + 1, total);
+                ImGui::Text(text(Text::VehiclePhotoOverlayCount), static_cast<unsigned>(current),
+                    static_cast<unsigned>(total), static_cast<unsigned>(total - std::min(photo_next_, total)));
+                ImGui::TextDisabled("%s", current ? vehicle_spawn::preset_name(photo_queue_[current - 1], language_) : "");
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", text(Text::VehiclePhotoOverlayStop));
+            } else if (const auto speed_kmh = trainer_features::current_vehicle_speed_kmh()) {
                 const auto speed = speed_unit_ == 0 ? *speed_kmh * (1.0f / 1.609344f) : *speed_kmh;
                 ImGui::Text(text(speed_unit_ == 0 ? Text::VehicleSpeedMph : Text::VehicleSpeedKmh), speed);
             } else {
                 ImGui::TextDisabled("%s", text(Text::SpeedometerNoVehicle));
             }
-            if (const auto condition = trainer_features::current_vehicle_engine_condition()) {
+            if (const auto condition = photo_state_ == PhotoState::Idle ?
+                    trainer_features::current_vehicle_engine_condition() : std::nullopt) {
                 const auto percent = std::min(100, static_cast<int>(
                     condition->current * 100.0f / condition->maximum + 0.5f));
                 ImGui::SameLine();
