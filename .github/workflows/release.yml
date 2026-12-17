@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to publish (created on the default branch if missing)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build/ci -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF
+
+      - name: Build
+        run: cmake --build build/ci --config Release --parallel
+
+      - name: Install
+        run: cmake --install build/ci --config Release --prefix build/install
+
+      - name: Package ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageFiles = @(
+            'gta6master.exe', 'gta6master-cli.exe', 'gta6master.dll',
+            '使用说明.txt', 'README.md', 'README.zh-CN.md',
+            'LICENSE', 'LICENSE-Dear-ImGui.txt', 'LICENSE-MinHook.txt', 'LICENSE-Lua-5.4.txt',
+            'examples/quick_actions.lua', 'examples/native_invoke.lua', 'examples/position_probe.lua',
+            'examples/trainer_options.lua'
+          )
+          foreach ($file in $packageFiles) {
+            if (!(Test-Path -LiteralPath (Join-Path 'build/install' $file) -PathType Leaf)) {
+              throw "Missing package file $file"
+            }
+          }
+          $inputs = @(
+            Get-ChildItem -LiteralPath build/install -File | Where-Object { $_.Name -in $packageFiles }
+            Get-Item -LiteralPath build/install/examples
+          )
+          Compress-Archive -LiteralPath $inputs.FullName -DestinationPath build/GTAVI-Master-x64.zip -CompressionLevel Optimal
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $PWD 'build/GTAVI-Master-x64.zip'))
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            if (@(Compare-Object $packageFiles $entries -CaseSensitive).Count -ne 0) {
+              throw 'ZIP contents do not match the package file list'
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item build/GTAVI-Master-x64.zip "build/GTAVI-Master-vehicle-pictures-$env:TAG-x64.zip"
+          gh release create $env:TAG "build/GTAVI-Master-vehicle-pictures-$env:TAG-x64.zip" `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+            --title "GTAVI Master vehicle pictures $env:TAG" --notes-file .github/release-notes.md
