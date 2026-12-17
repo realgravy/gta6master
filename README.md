@@ -19,6 +19,10 @@ This fork of [oakboat/gta6master](https://github.com/oakboat/gta6master) adds ve
 
 gta6master is an open-source GTA VI single-player trainer for Windows x64. The current Native runtime targets Scarlett `1.0.2.1` under VIctory. The loader attaches the accompanying `gta6master.dll` to the VIctory runner that owns the selected game window. The trainer draws its menu in a separate Win32/D3D11 window alongside VIctory's F1 and F3 panels.
 
+### Known issues
+
+- **F7 camera switch (game/runner bug, not this trainer):** pressing F7 to switch between first and third person can get the camera stuck in one view, and pressing F7 again does not switch it back. Reloading the save restores the camera. Avoid F7 before a photo run, since the pictures are taken from the normal third-person view.
+
 ## Running the trainer
 
 The archive includes a Chinese quick-start guide covering player controls, language selection, updates, and troubleshooting. [Usage guide](使用说明.txt)
