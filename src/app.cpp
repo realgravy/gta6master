@@ -302,8 +302,13 @@ public:
 #else
                 constexpr bool test_override = false;
 #endif
+                // Close on Esc release, not press: closing hands focus back to the game, and a
+                // still-held Esc would then reach the game and open its pause menu.
+                if (escape_pressed && foreground == window_) escape_armed_ = true;
+                const bool escape_released = escape_armed_ && !escape;
+                if (escape_released) escape_armed_ = false;
                 if ((menu_pressed && (foreground == window_ || foreground == game)) ||
-                    (escape_pressed && foreground == window_)) {
+                    (escape_released && (foreground == window_ || foreground == game))) {
                     close(game);
                 } else if (!test_override &&
                            (IsIconic(game) || (foreground != window_ && foreground != game))) {
@@ -419,6 +424,7 @@ private:
 
     void open(HWND game) {
         stop_photo_session(Text::VehiclePhotoSessionStopped);
+        escape_armed_ = false;
         trainer_features::set_menu_window(window_);
         const bool was_open = IsWindowVisible(window_) && !overlay_active_;
         overlay_active_ = false;
@@ -2180,6 +2186,7 @@ private:
     ULONGLONG photo_started_{};
     ULONGLONG photo_wait_until_{};
     ULONGLONG photo_settle_at_{};
+    bool escape_armed_{};
     HWND game_{};
 };
 
