@@ -862,6 +862,15 @@ std::size_t preset_count() {
     std::lock_guard lock(runtime_presets_mutex);
     return std::size(presets) + runtime_presets.size() + 1;
 }
+std::string model_name(std::uint64_t model) {
+    const auto known = std::find_if(std::begin(presets), std::end(presets),
+        [model](const Preset& preset) { return preset.model == model; });
+    if (known != std::end(presets)) return known->display_name;
+    const std::lock_guard lock(runtime_presets_mutex);
+    const auto discovered = std::find_if(runtime_presets.begin(), runtime_presets.end(),
+        [model](const RuntimePreset& preset) { return preset.model == model; });
+    return discovered != runtime_presets.end() ? discovered->display_name : std::string{};
+}
 const char* preset_name(std::size_t index, i18n::Language language) {
     if (index == 0) return i18n::utf8(language, Text::SpawnCurrentModelName);
     if (index <= std::size(presets)) return presets[index - 1].display_name;

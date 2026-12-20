@@ -3,6 +3,7 @@
 #include "native_invoker.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -34,6 +35,7 @@ std::size_t preset_count();
 // Index 0 copies the occupied model; indices 1..N use the embedded catalog.
 const char* preset_name(std::size_t index, i18n::Language language);
 const char* preset_internal_name(std::size_t index);
+std::string model_name(std::uint64_t model);
 std::size_t preset_category(std::size_t index) noexcept;
 bool preset_matches(std::size_t index, std::string_view search);
 std::size_t category_count() noexcept;

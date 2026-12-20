@@ -20,8 +20,10 @@
 #include <cstdio>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <thread>
+#include <utility>
 #if defined(GTA6MASTER_TESTING)
 #include <atomic>
 #endif
@@ -47,6 +49,363 @@ constexpr WeaponPreset weapon_presets[]{
 #include "weapon_catalog.inc"
 };
 
+struct VehicleShopLabel {
+    std::uint32_t id;
+    const char* group;
+    const char* name;
+};
+struct VehiclePartLabel {
+    std::uint32_t id;
+    const char* name;
+};
+constexpr VehicleShopLabel vehicle_shop_labels[]{
+#include "vehicle_shop_slots.inc"
+};
+constexpr VehiclePartLabel vehicle_part_labels[]{
+#include "vehicle_shop_parts.inc"
+};
+constexpr const char* vehicle_shop_groups[]{
+    "Performance", "Body", "Wheels & Tires", "Paint & Wraps", "Lights",
+    "Windows & Interior", "Police & Emergency", "Plates", "Advanced", "Other"
+};
+
+std::string shop_part_name(std::uint32_t id) {
+    if (!id) return "None";
+    const auto part = std::lower_bound(std::begin(vehicle_part_labels), std::end(vehicle_part_labels), id,
+        [](const VehiclePartLabel& label, std::uint32_t value) { return label.id < value; });
+    if (part != std::end(vehicle_part_labels) && part->id == id) return part->name;
+    char label[24]{};
+    std::snprintf(label, sizeof(label), "Part %08X", static_cast<unsigned>(id));
+    return label;
+}
+
+void save_preference(const wchar_t* name, DWORD value);
+
+// Saved preferences of the Current Vehicle tab, loaded with the menu's other preferences.
+bool shop_sort_descending{};
+bool shop_hide_unavailable{};
+
+// Sections of the tab: 0 is Paint Color, then vehicle_shop_groups in order. Saved by number, so
+// only append to that list.
+constexpr std::size_t shop_section_count = 1 + std::size(vehicle_shop_groups);
+std::vector<std::uint8_t> shop_section_order; // Empty until the user drags a section.
+
+const char* shop_section_name(std::uint8_t section) {
+    return section ? vehicle_shop_groups[section - 1] : "Paint Color";
+}
+
+bool valid_section_order(const std::vector<std::uint8_t>& order) {
+    if (order.size() != shop_section_count) return false;
+    for (std::size_t section = 0; section < shop_section_count; ++section)
+        if (std::find(order.begin(), order.end(), section) == order.end()) return false;
+    return true;
+}
+
+void save_section_order() {
+    const auto result = shop_section_order.empty() ?
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehicleShopSectionOrder") :
+        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehicleShopSectionOrder", REG_BINARY,
+            shop_section_order.data(), static_cast<DWORD>(shop_section_order.size()));
+    if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND)
+        gta6master_log::write("Could not save the Current Vehicle section order.");
+}
+
+void load_section_order() {
+    std::vector<std::uint8_t> order(shop_section_count);
+    auto size = static_cast<DWORD>(order.size());
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", L"VehicleShopSectionOrder", RRF_RT_REG_BINARY,
+            nullptr, order.data(), &size) != ERROR_SUCCESS) return;
+    order.resize(size);
+    if (valid_section_order(order)) shop_section_order = std::move(order);
+}
+
+struct SectionMove { int from{-1}, to{-1}; };
+
+// A header that can be dragged onto another one to take its place.
+bool draw_section_header(const char* name, int position, ImGuiTreeNodeFlags flags, SectionMove& move) {
+    const bool open = ImGui::CollapsingHeader(name, flags);
+    if (ImGui::BeginDragDropSource()) {
+        ImGui::SetDragDropPayload("shop_section", &position, sizeof(position));
+        ImGui::Text("Move %s", name);
+        ImGui::EndDragDropSource();
+    }
+    if (ImGui::BeginDragDropTarget()) {
+        if (const auto* payload = ImGui::AcceptDragDropPayload("shop_section"))
+            move = {*static_cast<const int*>(payload->Data), position};
+        ImGui::EndDragDropTarget();
+    }
+    return open;
+}
+
+void move_section(std::vector<std::uint8_t>& order, SectionMove move) {
+    const auto section = order[move.from];
+    order.erase(order.begin() + move.from);
+    order.insert(order.begin() + move.to, section);
+}
+
+// Case-insensitive, and numbers compare by value so "Paint 9" comes before "Paint 10".
+bool name_less(std::string_view a, std::string_view b) {
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
+    std::size_t i{}, j{};
+    while (i < a.size() && j < b.size()) {
+        if (digit(a[i]) && digit(b[j])) {
+            while (i < a.size() && a[i] == '0') ++i;
+            while (j < b.size() && b[j] == '0') ++j;
+            auto i_end = i, j_end = j;
+            while (i_end < a.size() && digit(a[i_end])) ++i_end;
+            while (j_end < b.size() && digit(b[j_end])) ++j_end;
+            if (i_end - i != j_end - j) return i_end - i < j_end - j;
+            if (const int order = a.substr(i, i_end - i).compare(b.substr(j, j_end - j))) return order < 0;
+            i = i_end;
+            j = j_end;
+            continue;
+        }
+        const auto left = static_cast<unsigned char>(lower(a[i++]));
+        const auto right = static_cast<unsigned char>(lower(b[j++]));
+        if (left != right) return left < right;
+    }
+    return a.size() - i < b.size() - j;
+}
+
+bool shop_name_before(std::string_view a, std::string_view b) {
+    return shop_sort_descending ? name_less(b, a) : name_less(a, b);
+}
+
+void draw_shop_sort_button() {
+    if (ImGui::ArrowButton("##sort", shop_sort_descending ? ImGuiDir_Up : ImGuiDir_Down)) {
+        shop_sort_descending = !shop_sort_descending;
+        save_preference(L"VehicleShopSortDescending", shop_sort_descending);
+    }
+    ImGui::SetItemTooltip("%s", shop_sort_descending ? "Sorted Z to A. Click for A to Z." :
+        "Sorted A to Z. Click for Z to A.");
+    ImGui::SameLine();
+    ImGui::TextUnformatted(shop_sort_descending ? "Descending" : "Ascending");
+}
+
+bool shop_slot_available(const trainer_features::ShopSlot* slot) {
+    return slot && slot->readable && !slot->parts.empty();
+}
+
+void draw_vehicle_shop_slot(std::uint32_t id, const char* name, const trainer_features::ShopSlot* slot,
+                            bool busy, std::uint32_t& selected_slot, std::uint32_t& selected_part) {
+    ImGui::PushID(static_cast<int>(id));
+    if (!shop_slot_available(slot)) {
+        ImGui::TextDisabled("%s (%s)", name, slot && !slot->readable ? "unreadable" : "unavailable");
+    } else if (ImGui::TreeNode(name)) {
+        ImGui::Text("Fitted: %s", shop_part_name(slot->fitted).c_str());
+        ImGui::BeginDisabled(busy);
+        const auto current = selected_slot == id ? selected_part : slot->fitted;
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.55f); // Leaves room for the sort label.
+        if (ImGui::BeginCombo("Part", shop_part_name(current).c_str(), ImGuiComboFlags_HeightLarge)) {
+            if (ImGui::Selectable("None", current == 0)) {
+                selected_slot = id;
+                selected_part = 0;
+            }
+            std::vector<std::pair<std::string, const trainer_features::ShopPart*>> parts;
+            parts.reserve(slot->parts.size());
+            for (const auto& part : slot->parts) parts.emplace_back(shop_part_name(part.id), &part);
+            std::stable_sort(parts.begin(), parts.end(),
+                [](const auto& a, const auto& b) { return shop_name_before(a.first, b.first); });
+            for (const auto& [part_name, entry] : parts) {
+                const auto& part = *entry;
+                ImGui::PushID(static_cast<int>(part.id));
+                if (part.rgb) {
+                    const auto rgb = *part.rgb;
+                    ImGui::ColorButton("##swatch", ImVec4(((rgb >> 16) & 255) / 255.0f,
+                        ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, 1.0f),
+                        ImGuiColorEditFlags_NoTooltip, ImVec2(ImGui::GetFontSize(), ImGui::GetFontSize()));
+                    ImGui::SameLine();
+                }
+                if (ImGui::Selectable(part_name.c_str(), current == part.id)) {
+                    selected_slot = id;
+                    selected_part = part.id;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        draw_shop_sort_button();
+        ImGui::BeginDisabled(selected_slot != id || selected_part == slot->fitted);
+        const bool removing = selected_slot == id && selected_part == 0;
+        if (ImGui::Button(removing ? "Remove Part###fit" : "Fit Part###fit") && trainer_features::fit_vehicle_shop_part(id, selected_part)) {
+            selected_slot = 0;
+            selected_part = 0;
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
+    ImGui::PopID();
+}
+
+const trainer_features::PaintColor* nearest_paint(const std::vector<trainer_features::PaintColor>& paints,
+                                                  std::uint32_t slot, const float (&color)[3]) {
+    const trainer_features::PaintColor* best{};
+    float best_distance{};
+    for (const auto& paint : paints) {
+        if (paint.slot != slot) continue;
+        float distance{};
+        for (int i = 0; i < 3; ++i) {
+            const float delta = ((paint.rgb >> (16 - 8 * i)) & 255) / 255.0f - color[i];
+            distance += delta * delta;
+        }
+        if (!best || distance < best_distance) {
+            best = &paint;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+void draw_paint_color(const char* name, const std::vector<trainer_features::PaintColor>& paints,
+                      std::uint32_t slot, std::uint32_t fallback_slot, float (&color)[3], bool busy) {
+    ImGui::PushID(name);
+    ImGui::ColorEdit3(name, color, ImGuiColorEditFlags_PickerHueWheel);
+    const auto* paint = nearest_paint(paints, slot, color);
+    if (!paint && fallback_slot) paint = nearest_paint(paints, fallback_slot, color);
+    if (paint) {
+        const auto rgb = paint->rgb;
+        ImGui::ColorButton("##match", ImVec4(((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f,
+            (rgb & 255) / 255.0f, 1.0f), ImGuiColorEditFlags_NoTooltip);
+        ImGui::SameLine();
+        ImGui::Text("Closest game paint: %s", shop_part_name(paint->id).c_str());
+        ImGui::SameLine();
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Button("Apply Color")) trainer_features::fit_vehicle_paint(*paint);
+        ImGui::EndDisabled();
+    } else {
+        ImGui::TextDisabled("The game has no paint for this.");
+    }
+    ImGui::PopID();
+}
+
+void draw_paint_colors(bool busy) {
+    static float primary[3]{0.78f, 0.08f, 0.08f}, secondary[3]{0.05f, 0.05f, 0.06f};
+
+    const auto paints = trainer_features::vehicle_paint_colors();
+    if (!paints) ImGui::TextUnformatted("Loading the game's paints...");
+    else if (paints->empty()) ImGui::TextWrapped("The game's paint list could not be read. See the Logs tab.");
+    else {
+        draw_paint_color("Primary", *paints, trainer_features::primary_paint_slot, 0, primary, busy);
+        draw_paint_color("Secondary", *paints, trainer_features::secondary_paint_slot,
+            trainer_features::secondary_paint_slot_alt, secondary, busy);
+    }
+}
+
+ImFont* bold_font{}; // Null if Windows has no Segoe UI Bold; the status then only changes color and size.
+
+void draw_shop_status(const char* message, trainer_features::ShopOutcome outcome) {
+    using trainer_features::ShopOutcome;
+    if (outcome == ShopOutcome::Info) {
+        ImGui::TextWrapped("%s", message);
+        return;
+    }
+    ImGui::PushFont(bold_font, ImGui::GetStyle().FontSizeBase * 1.15f);
+    ImGui::PushStyleColor(ImGuiCol_Text, outcome == ShopOutcome::Success ?
+        ImVec4(0.35f, 0.90f, 0.45f, 1.0f) : ImVec4(1.0f, 0.84f, 0.20f, 1.0f));
+    ImGui::TextWrapped("%s", message);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
+void draw_vehicle_shop_tab() {
+    static std::uint32_t selected_slot{}, selected_part{};
+    static bool could_not_queue{};
+    const auto shop = trainer_features::vehicle_shop_snapshot();
+    const bool busy = trainer_features::vehicle_shop_busy();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Read Current Vehicle")) {
+        could_not_queue = !trainer_features::read_vehicle_shop();
+        selected_slot = 0;
+        selected_part = 0;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Hide unavailable", &shop_hide_unavailable))
+        save_preference(L"VehicleShopHideUnavailable", shop_hide_unavailable);
+    ImGui::SameLine();
+    draw_shop_sort_button();
+    if (!shop_section_order.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Reset Order")) {
+            shop_section_order.clear();
+            save_section_order();
+        }
+        ImGui::SetItemTooltip("Puts the categories back in alphabetical order.");
+    }
+    if (busy) ImGui::TextUnformatted("Waiting for the game...");
+    else if (could_not_queue) draw_shop_status("The request could not be queued. Wait until the game is ready and try again.",
+        trainer_features::ShopOutcome::Warning);
+    else if (shop) draw_shop_status(shop->status.c_str(), shop->outcome);
+    else ImGui::TextWrapped("Sit in a vehicle and read it to see its compatible shop parts.");
+    if (!shop || shop->slots.empty()) return;
+    const auto name = vehicle_spawn::model_name(shop->model);
+    if (name.empty()) ImGui::Text("Vehicle model: %llX", static_cast<unsigned long long>(shop->model));
+    else ImGui::TextUnformatted(name.c_str());
+    ImGui::BeginChild("##vehicle_shop");
+    const auto find_label = [](std::uint32_t id) {
+        return std::find_if(std::begin(vehicle_shop_labels), std::end(vehicle_shop_labels),
+            [id](const VehicleShopLabel& label) { return label.id == id; });
+    };
+    auto order = shop_section_order;
+    if (order.empty()) {
+        // Paint Color first, "Other" last, the rest by name.
+        for (std::size_t section = 0; section < shop_section_count; ++section)
+            order.push_back(static_cast<std::uint8_t>(section));
+        std::stable_sort(order.begin() + 1, order.end(), [](std::uint8_t a, std::uint8_t b) {
+            const std::string_view left = shop_section_name(a), right = shop_section_name(b);
+            return left == "Other" || right == "Other" ? left != "Other" && right == "Other" :
+                shop_name_before(left, right);
+        });
+    }
+    SectionMove move;
+    struct Row { std::uint32_t id; std::string name; const trainer_features::ShopSlot* slot; };
+    for (int position = 0; position < static_cast<int>(order.size()); ++position) {
+        const auto* group = shop_section_name(order[position]);
+        if (!order[position]) {
+            if (draw_section_header(group, position, ImGuiTreeNodeFlags_DefaultOpen, move)) draw_paint_colors(busy);
+            continue;
+        }
+        // With unavailable slots hidden, a group that has nothing left to show goes too.
+        if (shop_hide_unavailable && std::none_of(shop->slots.begin(), shop->slots.end(),
+                [&](const trainer_features::ShopSlot& slot) {
+                    const auto label = find_label(slot.id);
+                    return shop_slot_available(&slot) &&
+                        std::string_view(label == std::end(vehicle_shop_labels) ? "Other" : label->group) == group;
+                })) continue;
+        if (!draw_section_header(group, position, 0, move)) continue;
+        std::vector<Row> rows;
+        for (const auto& label : vehicle_shop_labels) {
+            if (std::string_view(label.group) != group) continue;
+            const auto found = std::find_if(shop->slots.begin(), shop->slots.end(),
+                [&label](const trainer_features::ShopSlot& entry) { return entry.id == label.id; });
+            const auto* slot = found == shop->slots.end() ? nullptr : &*found;
+            if (shop_hide_unavailable && !shop_slot_available(slot)) continue;
+            rows.push_back({label.id, label.name, slot});
+        }
+        for (const auto& slot : shop->slots) {
+            if (std::string_view(group) != "Other") break;
+            if (find_label(slot.id) != std::end(vehicle_shop_labels)) continue;
+            if (shop_hide_unavailable && !shop_slot_available(&slot)) continue;
+            char name[24]{};
+            std::snprintf(name, sizeof(name), "Slot %08X", static_cast<unsigned>(slot.id));
+            rows.push_back({slot.id, name, &slot});
+        }
+        std::stable_sort(rows.begin(), rows.end(),
+            [](const Row& a, const Row& b) { return shop_name_before(a.name, b.name); });
+        for (const auto& row : rows)
+            draw_vehicle_shop_slot(row.id, row.name.c_str(), row.slot, busy, selected_slot, selected_part);
+    }
+    if (move.from >= 0 && move.from != move.to) {
+        move_section(order, move);
+        shop_section_order = order;
+        save_section_order();
+    }
+    ImGui::EndChild();
+}
+
 constexpr const char* weapon_categories[][2]{
     {"Pistols", "手枪"}, {"Revolvers", "左轮手枪"}, {"Submachine Guns", "冲锋枪"},
     {"Shotguns", "霰弹枪"}, {"Assault Rifles", "突击步枪"}, {"Tactical Rifles", "战术步枪"},
@@ -67,6 +426,78 @@ std::string utf8(const std::wstring& text) {
     result.resize(static_cast<std::size_t>(size - 1));
     return result;
 }
+
+void save_preference(const wchar_t* name, DWORD value) {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\gta6master", 0, nullptr, 0,
+            KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        gta6master_log::write("Could not save preference " + utf8(name) + ".");
+        return;
+    }
+    const auto result = RegSetValueExW(key, name, 0, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+    if (result != ERROR_SUCCESS)
+        gta6master_log::write("Could not save preference " + utf8(name) + ".");
+}
+
+bool menu_drag_finished{}; // Menu thread only: set when the user lets go of the dragged window.
+
+// While the menu is open, Esc belongs to the menu. Games can read the keyboard without having
+// focus, so the key is taken before it reaches the game. Menu thread only: Windows runs the
+// callback on the thread that installed the hook, while that thread pumps messages.
+class EscapeGuard {
+public:
+    ~EscapeGuard() { set_active(false, nullptr, nullptr); }
+    void set_active(bool active, HWND menu, HWND game) {
+        menu_ = menu;
+        game_ = game;
+        if (active == (hook_ != nullptr)) return;
+        if (!active) {
+            UnhookWindowsHookEx(hook_);
+            hook_ = nullptr;
+            down_ = released_ = false;
+            return;
+        }
+        if (failed_) return;
+        HMODULE module{};
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&EscapeGuard::callback), &module);
+        hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, &EscapeGuard::callback, module, 0);
+        if (!hook_) {
+            failed_ = true;
+            gta6master_log::write("Could not reserve Esc for the menu. The game may also react to it.");
+        }
+    }
+    // True once after a full press and release was kept from the game.
+    bool take_release() { return std::exchange(released_, false); }
+
+private:
+    static LRESULT CALLBACK callback(int code, WPARAM message, LPARAM data) {
+        const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+        if (code == HC_ACTION && key->vkCode == VK_ESCAPE) {
+            if (message == WM_KEYUP || message == WM_SYSKEYUP) {
+                if (down_) {
+                    down_ = false;
+                    released_ = true;
+                    return 1;
+                }
+            } else {
+                // Leave Alt+Esc, Ctrl+Esc and Esc in other programs alone.
+                const auto foreground = GetForegroundWindow();
+                if (down_ || ((foreground == menu_ || foreground == game_) &&
+                        !(key->flags & LLKHF_ALTDOWN) && !(GetAsyncKeyState(VK_CONTROL) & 0x8000))) {
+                    down_ = true;
+                    return 1;
+                }
+            }
+        }
+        return CallNextHookEx(nullptr, code, message, data);
+    }
+    static inline HHOOK hook_{};
+    static inline HWND menu_{}, game_{};
+    static inline bool down_{}, released_{}, failed_{};
+};
 
 #if defined(GTA6MASTER_TESTING)
 std::atomic<bool> test_visibility_override{};
@@ -99,6 +530,7 @@ LRESULT CALLBACK menu_proc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         return hit;
     }
     if (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_KEYMENU) return 0;
+    if (message == WM_EXITSIZEMOVE) menu_drag_finished = true;
     if (message == WM_CLOSE) {
         ShowWindow(window, SW_HIDE);
         return 0;
@@ -192,6 +624,13 @@ public:
         if (!chinese_font_available_) {
             gta6master_log::write("No Chinese menu font was found. ImGui will use its default font and English labels.");
         }
+        if (windows_directory_length > 0 && windows_directory_length == windows_directory.size()) {
+            if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault(); // The first font is the menu's default.
+            ImFontConfig bold_config{};
+            bold_config.Flags |= ImFontFlags_NoLoadError;
+            bold_font = io.Fonts->AddFontFromFileTTF(utf8(windows_directory + L"\\Fonts\\segoeuib.ttf").c_str(),
+                16.0f, &bold_config);
+        }
         refresh_language();
         ImGui::StyleColorsDark();
         auto& style = ImGui::GetStyle();
@@ -253,8 +692,10 @@ public:
         bool previous_menu_secondary = (GetAsyncKeyState(menu_hotkey_secondary_) & 0x8000) != 0;
         bool previous_escape = false;
         bool previous_waypoint_hotkey = (GetAsyncKeyState(waypoint_hotkey_) & 0x8000) != 0;
+        EscapeGuard escape_guard;
         while (true) {
             const bool visible = IsWindowVisible(window_) != FALSE;
+            escape_guard.set_active(visible && !overlay_active_, window_, game);
             const auto timeout = visible ? 12u : 30u;
             const DWORD wait = MsgWaitForMultipleObjects(1, &stop, FALSE, timeout, QS_ALLINPUT);
             if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED || !IsWindow(game)) break;
@@ -264,6 +705,7 @@ public:
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            if (std::exchange(menu_drag_finished, false)) remember_position();
             handle_photo_session(game);
             if (handle_picture_capture(game)) continue;
             // Infinite Focus switched by a Lua script: the hook belongs to this thread.
@@ -305,7 +747,8 @@ public:
                 // Close on Esc release, not press: closing hands focus back to the game, and a
                 // still-held Esc would then reach the game and open its pause menu.
                 if (escape_pressed && foreground == window_) escape_armed_ = true;
-                const bool escape_released = escape_armed_ && !escape;
+                // Esc normally arrives through the guard; the key state is the fallback without it.
+                const bool escape_released = escape_guard.take_release() || (escape_armed_ && !escape);
                 if (escape_released) escape_armed_ = false;
                 if ((menu_pressed && (foreground == window_ || foreground == game)) ||
                     (escape_released && (foreground == window_ || foreground == game))) {
@@ -364,6 +807,18 @@ private:
                 RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS && value < 360)
             photo_angle_ = static_cast<float>(value);
 
+        const auto load_value = [](const wchar_t* name, DWORD fallback) {
+            DWORD stored{}, stored_size = sizeof(stored);
+            return RegGetValueW(HKEY_CURRENT_USER, L"Software\\gta6master", name, RRF_RT_REG_DWORD,
+                nullptr, &stored, &stored_size) == ERROR_SUCCESS ? stored : fallback;
+        };
+        shop_sort_descending = load_value(L"VehicleShopSortDescending", 0) != 0;
+        shop_hide_unavailable = load_value(L"VehicleShopHideUnavailable", 0) != 0;
+        load_section_order();
+        position_saved_ = load_value(L"MenuPositionSaved", 0) != 0;
+        position_.x = static_cast<LONG>(load_value(L"MenuPositionX", 0));
+        position_.y = static_cast<LONG>(load_value(L"MenuPositionY", 0));
+
         const auto load_hotkey = [](const wchar_t* name, UINT fallback) {
             DWORD stored{};
             DWORD stored_size = sizeof(stored);
@@ -402,18 +857,32 @@ private:
         }
     }
 
-    void save_preference(const wchar_t* name, DWORD value) {
-        HKEY key{};
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\gta6master", 0, nullptr, 0,
-                KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
-            gta6master_log::write("Could not save preference " + utf8(name) + ".");
-            return;
-        }
-        const auto result = RegSetValueExW(key, name, 0, REG_DWORD,
-            reinterpret_cast<const BYTE*>(&value), sizeof(value));
-        RegCloseKey(key);
-        if (result != ERROR_SUCCESS)
-            gta6master_log::write("Could not save preference " + utf8(name) + ".");
+    void remember_position() {
+        RECT bounds{};
+        if (overlay_active_ || !GetWindowRect(window_, &bounds)) return;
+        position_ = {bounds.left, bounds.top};
+        position_saved_ = true;
+        save_preference(L"MenuPositionX", static_cast<DWORD>(position_.x));
+        save_preference(L"MenuPositionY", static_cast<DWORD>(position_.y));
+        save_preference(L"MenuPositionSaved", 1);
+    }
+
+    // The remembered position, or the middle of the game window. Always fully on a monitor, so a
+    // resolution change cannot leave the menu out of reach.
+    bool place_menu(HWND game) {
+        RECT bounds{};
+        if (!GetWindowRect(game, &bounds)) return false;
+        const RECT saved{position_.x, position_.y, position_.x + width_, position_.y + height_};
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (!GetMonitorInfoW(position_saved_ ? MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST) :
+                MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        const auto& work = monitor.rcWork;
+        const auto x = std::clamp(position_saved_ ? saved.left : (bounds.left + bounds.right - width_) / 2,
+            work.left, std::max(work.left, work.right - width_));
+        const auto y = std::clamp(position_saved_ ? saved.top : (bounds.top + bounds.bottom - height_) / 2,
+            work.top, std::max(work.top, work.bottom - height_));
+        SetWindowPos(window_, HWND_NOTOPMOST, x, y, width_, height_, SWP_SHOWWINDOW);
+        return true;
     }
 
     HRESULT create_device(D3D_DRIVER_TYPE driver, const DXGI_SWAP_CHAIN_DESC& desc) {
@@ -431,16 +900,7 @@ private:
         RemovePropW(window_, L"gta6master.speedometer.overlay");
         set_window_interactive(true);
         if (!resize_window(width_, height_)) return;
-        RECT bounds{};
-        if (!GetWindowRect(game, &bounds)) return;
-        MONITORINFO monitor{sizeof(MONITORINFO)};
-        if (!GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), &monitor)) return;
-        const auto& work = monitor.rcWork;
-        const auto x = std::clamp((bounds.left + bounds.right - width_) / 2,
-            work.left, std::max(work.left, work.right - width_));
-        const auto y = std::clamp((bounds.top + bounds.bottom - height_) / 2,
-            work.top, std::max(work.top, work.bottom - height_));
-        SetWindowPos(window_, HWND_NOTOPMOST, x, y, width_, height_, SWP_SHOWWINDOW);
+        if (!place_menu(game)) return;
         SetForegroundWindow(window_);
         refresh_language();
         if (!was_open) lua_scripts::emit_event("menu.open");
@@ -1944,6 +2404,16 @@ private:
         if (hotkey_conflict) ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.30f, 1.0f),
             "%s", text(Text::HotkeyConflict));
         ImGui::TextWrapped("%s", text(Text::HotkeyHelp));
+        ImGui::Separator();
+        ImGui::TextWrapped("The menu opens where you last dragged it.");
+        ImGui::BeginDisabled(!position_saved_);
+        const bool reset = ImGui::Button("Reset Window Position");
+        ImGui::EndDisabled();
+        if (reset) {
+            position_saved_ = false;
+            save_preference(L"MenuPositionSaved", 0);
+            place_menu(game_);
+        }
     }
 
     HRESULT draw() {
@@ -2014,6 +2484,10 @@ private:
             }
             if (ImGui::BeginTabItem(text(Text::VehicleTab))) {
                 draw_vehicle_tab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Current Vehicle")) {
+                draw_vehicle_shop_tab();
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem(text(Text::WeaponsTab))) {
@@ -2122,6 +2596,8 @@ private:
     bool spawn_enter_vehicle_{};
     bool spawn_unlocked_{};
     int speed_unit_{1};
+    bool position_saved_{};
+    POINT position_{};
     UINT menu_hotkey_primary_{VK_INSERT};
     UINT menu_hotkey_secondary_{VK_HOME};
     UINT waypoint_hotkey_{VK_END};

@@ -41,6 +41,7 @@ jobs:
             'gta6master.exe', 'gta6master-cli.exe', 'gta6master.dll',
             '使用说明.txt', 'README.md', 'README.zh-CN.md',
             'LICENSE', 'LICENSE-Dear-ImGui.txt', 'LICENSE-MinHook.txt', 'LICENSE-Lua-5.4.txt',
+            'LICENSE-Kerosene.txt',
             'examples/quick_actions.lua', 'examples/native_invoke.lua', 'examples/position_probe.lua',
             'examples/trainer_options.lua'
           )
@@ -72,7 +73,7 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Copy-Item build/GTAVI-Master-x64.zip "build/GTAVI-Master-vehicle-pictures-$env:TAG-x64.zip"
-          gh release create $env:TAG "build/GTAVI-Master-vehicle-pictures-$env:TAG-x64.zip" `
+          Copy-Item build/GTAVI-Master-x64.zip "build/GTAVI-Master-$env:TAG-x64.zip"
+          gh release create $env:TAG "build/GTAVI-Master-$env:TAG-x64.zip" `
             --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
-            --title "GTAVI Master vehicle pictures $env:TAG" --notes-file .github/release-notes.md
+            --title "GTAVI Master $env:TAG" --notes-file .github/release-notes.md

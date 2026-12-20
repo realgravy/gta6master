@@ -4,7 +4,33 @@ English | [简体中文](README.zh-CN.md)
 
 ## What's new in this fork
 
-This fork of [oakboat/gta6master](https://github.com/oakboat/gta6master) adds vehicle pictures to the vehicle spawn menu and a few quality-of-life changes.
+This fork of [oakboat/gta6master](https://github.com/oakboat/gta6master) adds a Current Vehicle tab for fitting parts and paint, vehicle pictures in the vehicle spawn menu, and a few quality-of-life changes.
+
+### Current Vehicle tab
+
+Change the parts and paint of the vehicle you are sitting in.
+
+![Current Vehicle tab with the color picker open, and the car painted green](docs/current-vehicle-green.jpg)
+
+![The same car after picking blue and clicking Apply Color](docs/current-vehicle-blue.jpg)
+
+1. Sit in a vehicle and click **Read Current Vehicle**. Click it again whenever you change vehicles; a part chosen for the old vehicle is refused.
+2. Click a category such as **Body**, **Lights** or **Wheels & Tires** to open it, then click an item in it.
+3. Pick a part from the list and click **Fit Part**. To empty the slot, pick **None** at the top of the list and click **Remove Part**.
+4. Check the message at the top. Green means the part was fitted or removed and verified. Yellow means it did not take.
+
+**Paint Color.** Pick a primary or secondary color and click **Apply Color**. The game has no way to set an exact color, so the trainer fits the closest of the game's own paints.
+
+**Arranging the categories**
+
+- **Move a category:** hold the mouse button on it, drag it onto another category and let go. It takes that place, and the order is saved.
+- **Reset Order** appears once you have moved a category. It puts the categories back in alphabetical order.
+- **Ascending / Descending:** the arrow button sorts the lists A to Z or Z to A, and the choice is saved. Once you have arranged the categories yourself, it only sorts the items and parts inside them.
+- **Hide unavailable** leaves out slots and categories this vehicle has no parts for. They are grayed out otherwise. This is saved too.
+
+Turn off the temporary Nitro toggle in the **Vehicle** tab before fitting a shop nitrous part. Plate text is limited to the game's own presets, under **Plates**. The live slot list, part labels and paint catalog are based on [Kerosene's mod shop research](https://kerosene.gg/research/vehicles/mod-shop-and-parts/) ([license](LICENSE-Kerosene.txt)).
+
+### Vehicle pictures
 
 ![Vehicle tab: vehicle list on the left, in-game picture of the selected vehicle on the right](docs/vehicle-tab.png)
 
@@ -29,7 +55,7 @@ The archive includes a Chinese quick-start guide covering player controls, langu
 
 1. Start VIctory and enter Story Mode. Run `gta6master.exe` with `gta6master.dll` in the same folder.
 2. Select the game window and click **Inject DLL**. With **Options → Inject into vodka.exe automatically** (on by default), the loader injects into `vodka.exe` by itself about eight seconds after its window appears, once per game process. The loader title shows the build date and version. Explorer, settings windows and launchers are refused. If you have multiple windows, use the title and PID to select the right one.
-3. Return to the game and press **Insert** or **Home** to open the menu (**End** teleports to the map waypoint). Drag the title bar to move it. The **Settings** tab lets you rebind the two menu keys and waypoint teleport key. **Esc** closes the menu.
+3. Return to the game and press **Insert** or **Home** to open the menu (**End** teleports to the map waypoint). Drag the title bar to move it; the menu remembers the position, and **Settings > Reset Window Position** centers it again. The **Settings** tab lets you rebind the two menu keys and waypoint teleport key. **Esc** closes the menu, and the menu keeps that key press from reaching the game.
 4. To unload the trainer while VIctory keeps running, select the loaded instance and click **Unload DLL**.
 
 The menu scales with Windows DPI and available screen space. Feature pages scroll independently, the tab bar remains navigable on narrower windows, and gameplay controls are grouped under section headings. A fixed footer keeps the latest action status visible while scrolling.
@@ -213,3 +239,10 @@ CTest uses a standalone Win32 host to exercise loading, startup logging, menu vi
 `tools/mingw-check.sh` cross-compiles the project on Linux with MinGW-w64 into `build-mingw/`. With `--smoke` it also runs the unit tests and loads the DLL into the test host under Wine in a fresh prefix, then checks the Lua smoke tests, that every test and example script loads, and that the DLL detaches cleanly. It needs CMake, `x86_64-w64-mingw32-gcc`, and for `--smoke` Wine and a display.
 
 Game code is called through `fault_guard::run` and `fault_guard::guarded` ([fault guard](src/fault_guard.hpp)), which catch hardware faults and let Windows unwind the game's frames first. MSVC builds use `__try`/`__except`. GCC has no SEH keywords, so MinGW builds use a small assembly trampoline whose unwind data names `__C_specific_handler` with the scope table MSVC would emit, giving the same filtering and unwinding. `gta6master_fault_guard_test` checks both, including that a faulting frame's `__finally` cleanup runs. The Wine run is not a substitute for Windows: confirm a MinGW build on Windows before using it in the game. Destructors in the guarded code do not run on a fault with either compiler (MSVC builds use `/EHsc`), so put cleanup after the guarded call.
+
+## Languages and credits
+
+- **Languages:** C++ for the trainer and loader, Lua for scripts, and CMake, PowerShell, Python and shell for building and testing.
+- **Claude** (Anthropic) helped write the code and documentation for this fork, including the Current Vehicle tab.
+- **[oakboat/gta6master](https://github.com/oakboat/gta6master)** is the original project.
+- **[Kerosene](https://kerosene.gg/research/vehicles/mod-shop-and-parts/)** provided the mod shop research, part labels and paint catalog notes ([license](LICENSE-Kerosene.txt)).

@@ -12,9 +12,11 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace trainer_features {
@@ -238,6 +240,224 @@ TrackerScan scan_tracker(Entity guid, TrackerPart& tracker) noexcept {
 bool vehicle_entity_id(Entity vehicle, std::uint32_t& id) noexcept {
     const auto entity = resolve(vehicle);
     return entity && read(entity + 0x9C, id);
+}
+
+// The live slot-list ABI is described in Kerosene's vehicle mod shop research (MIT),
+// credited there to menyoo-dx12, fraustiz, and Gamen0ut.
+// game_image_base() validates the Scarlett image timestamp and size before returning it.
+constexpr std::uintptr_t shop_slots_rva = 0x03816DB0, shop_parts_rva = 0x03817190;
+constexpr std::uintptr_t shop_free_rva = 0x04D9C130;
+constexpr std::uint64_t shop_paint_rgb = 0xCC9674C536710C5C;
+struct ShopList { std::uint32_t capacity{}, size{}; std::uintptr_t data{}, reserved[2]{}; };
+std::mutex shop_mutex;
+std::shared_ptr<const VehicleShop> shop_result;
+std::atomic<bool> shop_busy{};
+bool shop_faulted = false; // Script thread only.
+struct PendingShopFit {
+    Entity vehicle{};
+    std::uint32_t entity_id{}, slot{}, previous{}, requested{};
+    std::uint64_t verify_at{};
+};
+std::optional<PendingShopFit> pending_shop_fit;
+
+Entity shop_vehicle() {
+    const auto ped = invoke<Ped>(player, 0);
+    const auto vehicle = ped.IsValid() ? invoke<Entity>(current_vehicle, ped, false) : Entity{};
+    return vehicle.IsValid() && invoke<bool>(exists, vehicle) ? vehicle : Entity{};
+}
+
+bool read_shop_list(std::uint32_t entity, std::uint32_t slot, std::vector<std::uint32_t>& out) {
+    if (shop_faulted || !executable(shop_slots_rva) || !executable(shop_parts_rva) || !executable(shop_free_rva))
+        return false;
+    const auto base = game_image_base();
+    ShopList list{};
+    const bool called = fault_guard::guarded([&] {
+        if (slot) reinterpret_cast<void (*)(std::uint32_t, std::uint32_t, ShopList*)>(
+            base + shop_parts_rva)(entity, slot, &list);
+        else reinterpret_cast<void (*)(std::uint32_t, ShopList*)>(base + shop_slots_rva)(entity, &list);
+    });
+    bool valid = called && list.size <= 65536 && (!list.size || list.data);
+    if (valid && list.size) {
+        out.resize(list.size);
+        valid = !process_memory::read(list.data, {reinterpret_cast<char*>(out.data()), out.size() * sizeof(out[0])});
+    }
+    if (called && list.data) {
+        const bool freed = fault_guard::guarded([&] {
+            reinterpret_cast<void (*)(std::uintptr_t)>(base + shop_free_rva)(list.data);
+        });
+        valid = valid && freed;
+    }
+    if (!valid) {
+        out.clear();
+        shop_faulted = true;
+        gta6master_log::write("Vehicle shop disabled after an invalid or faulted game list.");
+    }
+    return valid;
+}
+
+std::optional<std::uint32_t> paint_color(std::uint32_t part) {
+    if (!find_handler(shop_paint_rgb)) return std::nullopt;
+    alignas(16) int red{};
+    alignas(16) int green{};
+    alignas(16) int blue{};
+    if (!invoke<bool>(shop_paint_rgb, part, &red, &green, &blue) ||
+        red < 0 || red > 255 || green < 0 || green > 255 || blue < 0 || blue > 255) return std::nullopt;
+    return (std::uint32_t(red) << 16) | (std::uint32_t(green) << 8) | std::uint32_t(blue);
+}
+
+// Catalog layout as described by Kerosene's paint research (MIT), from letilav0/VISE (MIT).
+constexpr std::uintptr_t item_catalog_rva = 0x0AB83EB8, item_database_rva = 0x0AB83EC0;
+constexpr std::uint64_t mod_item_slot = 0xAC7E989CA0303B7A;
+constexpr std::uint32_t third_paint_slot = 0x5A3D8325, paint_trait = 3;
+std::shared_ptr<const std::vector<PaintColor>> paint_result; // Guarded by shop_mutex.
+// Script thread only. Colors are looked up a few per tick so the game does not hitch.
+struct PaintLoad {
+    bool started{}, active{};
+    std::size_t next{};
+    std::vector<std::uint32_t> items;
+    std::vector<PaintColor> colors;
+} paint_load;
+
+bool is_paint_slot(std::uint32_t slot) noexcept {
+    return slot == primary_paint_slot || slot == secondary_paint_slot ||
+        slot == secondary_paint_slot_alt || slot == third_paint_slot;
+}
+
+bool read_paint_items(std::vector<std::uint32_t>& out) {
+    const auto base = game_image_base();
+    std::uintptr_t catalog{}, database{}, offsets{};
+    std::uint32_t total{};
+    if (!base || !read(base + item_catalog_rva, catalog) || !read(base + item_database_rva, database) ||
+        !catalog || !database || !read(catalog + 0x14, total) || !read(catalog + 0x18, offsets) ||
+        !offsets || !total || total > 262144) return false;
+    const auto pointer_like = [](std::uintptr_t value) { return value >= 0x10000 && !(value >> 47); };
+    out.assign(total, 0);
+    auto* items = out.data();
+    std::size_t found{};
+    const bool completed = fault_guard::guarded([&] {
+        for (std::uint32_t i = 0; i < total; ++i) {
+            const auto offset = reinterpret_cast<const std::uint32_t*>(offsets)[i];
+            if (!offset) continue;
+            const auto entry = database + offset;
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(entry);
+            const auto id = *reinterpret_cast<const std::uint32_t*>(entry + 0x20);
+            if (bytes[0x19] != 1 || !id) continue;
+            const auto meta = *reinterpret_cast<const std::uintptr_t*>(entry + 0x10);
+            bool paint = pointer_like(meta) && is_paint_slot(*reinterpret_cast<const std::uint32_t*>(meta + 0x0C));
+            const auto traits = *reinterpret_cast<const std::uintptr_t*>(entry + 0x50);
+            const auto trait_end = *reinterpret_cast<const std::uint32_t*>(entry + 0x2C);
+            const std::uint32_t trait_start = bytes[0x70];
+            if (!paint && pointer_like(traits) && trait_end > trait_start && trait_end - trait_start <= 64) {
+                const auto* ids = reinterpret_cast<const std::uint32_t*>(traits + bytes[0x71] * 4u);
+                for (std::uint32_t j = 0; j < trait_end - trait_start && !paint; ++j) paint = ids[j] == paint_trait;
+            }
+            if (paint) items[found++] = id;
+        }
+    });
+    out.resize(completed ? found : 0);
+    return completed;
+}
+
+void publish_paints() {
+    gta6master_log::write("Vehicle paint catalog: " + std::to_string(paint_load.items.size()) + " paint items, " +
+        std::to_string(paint_load.colors.size()) + " with a color.");
+    paint_load.active = false;
+    paint_load.items.clear();
+    const std::lock_guard lock(shop_mutex);
+    paint_result = std::make_shared<std::vector<PaintColor>>(std::move(paint_load.colors));
+}
+
+void start_paint_load() {
+    if (paint_load.started) return;
+    paint_load.started = true;
+    if (!handlers({shop_paint_rgb, mod_item_slot}) || !read_paint_items(paint_load.items)) {
+        gta6master_log::write("The game's paint catalog could not be read.");
+        publish_paints();
+        return;
+    }
+    paint_load.active = true;
+}
+
+void paint_load_tick() {
+    if (!paint_load.active) return;
+    const auto end = std::min(paint_load.next + 100, paint_load.items.size());
+    for (; paint_load.next < end; ++paint_load.next) {
+        const auto id = paint_load.items[paint_load.next];
+        const auto rgb = paint_color(id);
+        if (!rgb) continue;
+        const auto slot = invoke<std::uint32_t>(mod_item_slot, id);
+        if (is_paint_slot(slot)) paint_load.colors.push_back({id, slot, *rgb});
+    }
+    if (paint_load.next == paint_load.items.size()) publish_paints();
+}
+
+VehicleShop read_shop(Entity vehicle) {
+    VehicleShop result{};
+    result.vehicle = vehicle;
+    if (!vehicle.IsValid() || !vehicle_entity_id(vehicle, result.entity_id)) {
+        result.status = "Sit in a vehicle, then read it again.";
+        result.outcome = ShopOutcome::Warning;
+        return result;
+    }
+    result.model = invoke<std::uint64_t>(model_get, vehicle);
+    std::vector<std::uint32_t> slots;
+    if (!read_shop_list(result.entity_id, 0, slots)) {
+        result.status = "The game could not read this vehicle's mod kit.";
+        result.outcome = ShopOutcome::Warning;
+        return result;
+    }
+    for (const auto slot : slots) {
+        if (!slot || std::any_of(result.slots.begin(), result.slots.end(),
+                [slot](const ShopSlot& entry) { return entry.id == slot; })) continue;
+        ShopSlot entry{};
+        entry.id = slot;
+        std::vector<std::uint32_t> parts;
+        entry.readable = read_shop_list(result.entity_id, slot, parts) && vehicle_part(vehicle, slot, entry.fitted);
+        if (entry.readable) {
+            std::unordered_set<std::uint32_t> included;
+            for (const auto part : parts) {
+                if (part && included.insert(part).second) entry.parts.push_back({part, paint_color(part)});
+            }
+        }
+        result.slots.push_back(std::move(entry));
+    }
+    start_paint_load();
+    result.status = result.slots.empty() ? "This vehicle has no shop slots." : "Read the current vehicle's mod kit.";
+    return result;
+}
+
+void publish_shop(VehicleShop result) {
+    const std::lock_guard lock(shop_mutex);
+    shop_result = std::make_shared<VehicleShop>(std::move(result));
+    shop_busy.store(false);
+}
+
+void verify_shop_fit() {
+    if (!pending_shop_fit || GetTickCount64() < pending_shop_fit->verify_at) return;
+    const auto change = *pending_shop_fit;
+    pending_shop_fit.reset();
+    std::uint32_t id{}, actual{};
+    const bool same_entity = invoke<bool>(exists, change.vehicle) &&
+        vehicle_entity_id(change.vehicle, id) && id == change.entity_id;
+    const bool readable = same_entity && vehicle_part(change.vehicle, change.slot, actual);
+    if (readable && !actual && change.previous && change.requested)
+        invoke<void>(mod_add, change.vehicle, change.previous, false);
+    const auto vehicle = shop_vehicle();
+    if (!same_entity || !(vehicle == change.vehicle)) {
+        VehicleShop result{};
+        result.status = "Vehicle changed. Use Read Current Vehicle before applying parts."; result.outcome = ShopOutcome::Warning;
+        publish_shop(std::move(result));
+        return;
+    }
+    auto result = read_shop(vehicle);
+    result.outcome = readable && actual == change.requested ? ShopOutcome::Success : ShopOutcome::Warning;
+    if (!change.requested)
+        result.status = readable && !actual ? "Part removed and verified." :
+            readable ? "The slot is not empty. The game kept the part or fitted its own default." :
+            "The game did not confirm that the part was removed.";
+    else result.status = readable && actual == change.requested ? "Part fitted and verified." :
+        "The game did not confirm the new part. The previous part was requested back if the slot was empty.";
+    publish_shop(std::move(result));
 }
 void auto_repair_tick(Entity vehicle) {
     auto& wanted = desired[static_cast<std::size_t>(Toggle::AutoRepair)];
@@ -699,6 +919,76 @@ void noclip_tick(Entity entity) {
 }
 } // namespace
 
+std::shared_ptr<const VehicleShop> vehicle_shop_snapshot() {
+    const std::lock_guard lock(shop_mutex);
+    return shop_result;
+}
+
+bool vehicle_shop_busy() noexcept { return shop_busy.load(); }
+
+bool read_vehicle_shop() {
+    if (!handlers({player, current_vehicle, exists, model_get}) || shop_busy.exchange(true)) return false;
+    if (queue([] { publish_shop(read_shop(shop_vehicle())); })) return true;
+    shop_busy.store(false);
+    return false;
+}
+
+// Catalog paints are not all in the vehicle's own parts list, so they skip that check. The game
+// decides whether it takes the paint, and verify_shop_fit reads the slot back.
+static bool queue_shop_fit(std::uint32_t slot, std::uint32_t part, bool catalog_paint) {
+    const auto snapshot = vehicle_shop_snapshot();
+    if (!snapshot || !handlers({player, current_vehicle, exists, mod_add, mod_remove}) ||
+        shop_busy.exchange(true)) return false;
+    if (queue([snapshot, slot, part, catalog_paint] {
+        const auto vehicle = shop_vehicle();
+        std::uint32_t id{};
+        if (!vehicle.IsValid() || !(vehicle == snapshot->vehicle) || !vehicle_entity_id(vehicle, id) ||
+            id != snapshot->entity_id) {
+            VehicleShop result{};
+            result.status = "Vehicle changed. Use Read Current Vehicle before applying parts."; result.outcome = ShopOutcome::Warning;
+            publish_shop(std::move(result));
+            return;
+        }
+        std::vector<std::uint32_t> slots, parts;
+        std::uint32_t previous{};
+        const bool trainer_owns_nitro = slot == nitro_category &&
+            (desired[static_cast<std::size_t>(Toggle::Nitro)].load() || nitro.phase != Nitro::Phase::Idle);
+        const auto listed = [&] {
+            return read_shop_list(id, 0, slots) && std::find(slots.begin(), slots.end(), slot) != slots.end() &&
+                read_shop_list(id, slot, parts) &&
+                (!part || std::find(parts.begin(), parts.end(), part) != parts.end());
+        };
+        if (trainer_owns_nitro || (!catalog_paint && !listed()) || !vehicle_part(vehicle, slot, previous)) {
+            auto result = read_shop(vehicle);
+            result.status = trainer_owns_nitro ? "Turn off the Vehicle tab's Nitro toggle before fitting nitrous." :
+                "This part is no longer available for the vehicle's current kit.";
+            result.outcome = ShopOutcome::Warning;
+            publish_shop(std::move(result));
+            return;
+        }
+        if (previous == part) {
+            auto result = read_shop(vehicle);
+            result.status = part ? "That part is already fitted." : "That slot is already empty.";
+            publish_shop(std::move(result));
+            return;
+        }
+        if (previous) invoke<void>(mod_remove, vehicle, previous);
+        if (part) invoke<void>(mod_add, vehicle, part, false);
+        pending_shop_fit = PendingShopFit{vehicle, id, slot, previous, part, GetTickCount64() + 400};
+    })) return true;
+    shop_busy.store(false);
+    return false;
+}
+
+bool fit_vehicle_shop_part(std::uint32_t slot, std::uint32_t part) { return queue_shop_fit(slot, part, false); }
+
+std::shared_ptr<const std::vector<PaintColor>> vehicle_paint_colors() {
+    const std::lock_guard lock(shop_mutex);
+    return paint_result;
+}
+
+bool fit_vehicle_paint(const PaintColor& paint) { return paint.id && queue_shop_fit(paint.slot, paint.id, true); }
+
 bool available(Toggle feature) noexcept {
     if (!handlers({player, exists})) return false;
     switch (feature) {
@@ -862,6 +1152,8 @@ void set_noclip_speed(float speed) noexcept {
 }
 void tick() {
     if (stopping) return;
+    verify_shop_fit();
+    paint_load_tick();
     ped_spawn_tick();
     teleport_tick();
     const auto menu = menu_window.load(std::memory_order_acquire);

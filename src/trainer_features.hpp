@@ -4,7 +4,10 @@
 #include "native_invoker.hpp"
 #include <cstdint>
 #include <optional>
+#include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace trainer_features {
 
@@ -15,6 +18,37 @@ enum class Toggle {
 };
 struct alignas(16) Vector3 { float x{}, y{}, z{}, reserved{}; };
 struct VehicleEngineCondition { float current{}, maximum{}; };
+struct ShopPart {
+    std::uint32_t id{};
+    std::optional<std::uint32_t> rgb;
+};
+struct ShopSlot {
+    std::uint32_t id{}, fitted{};
+    bool readable{};
+    std::vector<ShopPart> parts;
+};
+enum class ShopOutcome { Info, Success, Warning };
+struct VehicleShop {
+    native_invoker::Entity vehicle{};
+    std::uint32_t entity_id{};
+    std::uint64_t model{};
+    std::string status;
+    ShopOutcome outcome{ShopOutcome::Info};
+    std::vector<ShopSlot> slots;
+};
+
+std::shared_ptr<const VehicleShop> vehicle_shop_snapshot();
+bool vehicle_shop_busy() noexcept;
+bool read_vehicle_shop();
+bool fit_vehicle_shop_part(std::uint32_t slot, std::uint32_t part); // part 0 empties the slot.
+
+// The game's own paint items that have a color. There is no native that sets an RGB color directly.
+inline constexpr std::uint32_t primary_paint_slot = 0xFDB508CB;
+inline constexpr std::uint32_t secondary_paint_slot = 0x96853611, secondary_paint_slot_alt = 0x32A87BF6;
+struct PaintColor { std::uint32_t id{}, slot{}, rgb{}; };
+// Null until the first vehicle read has loaded them; empty if the game's catalog could not be read.
+std::shared_ptr<const std::vector<PaintColor>> vehicle_paint_colors();
+bool fit_vehicle_paint(const PaintColor& paint);
 
 bool available(Toggle feature) noexcept;
 bool enabled(Toggle feature) noexcept;
